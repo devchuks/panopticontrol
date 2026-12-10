@@ -34,6 +34,7 @@ struct Reading {
     std::vector<NetworkRate> adapters;
     std::optional<double> receive_bytes_per_second;
     std::optional<double> send_bytes_per_second;
+    std::vector<GpuReading> gpus;
 };
 
 struct PollResult {

@@ -29,11 +29,23 @@ public:
         return exit_code_;
     }
 
-    // Like wait(), but gives up after `timeout`. Returns true if stop was requested.
+    // Like wait(), but gives up after `timeout`, or returns early after wake(). Returns true if
+    // stop was requested.
     template <class Rep, class Period>
     bool wait_for(std::chrono::duration<Rep, Period> timeout) {
         std::unique_lock lock(mutex_);
-        return cv_.wait_for(lock, timeout, [this] { return requested_; });
+        cv_.wait_for(lock, timeout, [this] { return requested_ || woken_; });
+        woken_ = false;
+        return requested_;
+    }
+
+    // Ends the current (or next) wait_for early without asking to stop. Used for "refresh now".
+    void wake() {
+        {
+            std::lock_guard lock(mutex_);
+            woken_ = true;
+        }
+        cv_.notify_all();
     }
 
     bool requested() const {
@@ -45,6 +57,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     bool requested_ = false;
+    bool woken_ = false;
     int exit_code_ = 0;
 };
 

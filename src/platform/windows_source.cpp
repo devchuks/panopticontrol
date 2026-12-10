@@ -1,5 +1,6 @@
 #include "platform/windows_source.h"
 
+#include "core/gpu_usage.h"
 #include "platform/platform.h"
 
 #include <winsock2.h>
@@ -8,9 +9,14 @@
 #include <dxgi.h>
 #include <iphlpapi.h>
 #include <mmsystem.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
 #include <memory>
 #include <string_view>
 
@@ -162,9 +168,138 @@ std::vector<std::string> audio_names() {
 
 }  // namespace
 
+// GPU use per adapter, from the same performance counters Task Manager reads. One PDH query
+// stays open; each sample collects it once (two collections are needed for a percentage).
+struct WindowsSource::Gpus {
+    struct Adapter {
+        std::string luid;  // "luid_0x..._0x...", lower case, to match counter instance names
+        std::string name;
+        std::uint64_t dedicated_total = 0;
+    };
+    std::vector<Adapter> adapters;
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER engine = nullptr;
+    PDH_HCOUNTER memory = nullptr;
+
+    Gpus() {
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+            return;
+        }
+        std::vector<std::array<UINT, 4>> ids;
+        for (UINT i = 0; i < max_devices; ++i) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(i, adapter.GetAddressOf()))) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 d{};
+            if (FAILED(adapter->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+                continue;
+            }
+            // Hybrid laptops can list the same chip twice (one entry per display path). Keep the first.
+            const bool seen = std::any_of(ids.begin(), ids.end(), [&](const auto& id) {
+                return id == std::array<UINT, 4>{d.VendorId, d.DeviceId, d.SubSysId, d.Revision};
+            });
+            if (seen) {
+                continue;
+            }
+            ids.push_back({d.VendorId, d.DeviceId, d.SubSysId, d.Revision});
+            char luid[40];
+            std::snprintf(luid, sizeof luid, "luid_0x%08lx_0x%08lx",
+                          static_cast<unsigned long>(d.AdapterLuid.HighPart),
+                          static_cast<unsigned long>(d.AdapterLuid.LowPart));
+            adapters.push_back({luid, utf8(d.Description), d.DedicatedVideoMemory});
+        }
+        if (adapters.empty() || PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) {
+            query = nullptr;
+            return;
+        }
+        if (PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &engine) != ERROR_SUCCESS) {
+            engine = nullptr;
+        }
+        if (PdhAddEnglishCounterW(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &memory) != ERROR_SUCCESS) {
+            memory = nullptr;
+        }
+        PdhCollectQueryData(query);  // the baseline for the first percentage
+    }
+    ~Gpus() {
+        if (query) {
+            PdhCloseQuery(query);
+        }
+    }
+    Gpus(const Gpus&) = delete;
+    Gpus& operator=(const Gpus&) = delete;
+
+    // All current instances of a counter, names lower-cased. Empty if it has no valid data yet.
+    static std::vector<std::pair<std::string, double>> values(PDH_HCOUNTER counter) {
+        std::vector<std::pair<std::string, double>> out;
+        if (!counter) {
+            return out;
+        }
+        constexpr DWORD format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+        DWORD bytes = 0;
+        DWORD count = 0;
+        if (PdhGetFormattedCounterArrayW(counter, format, &bytes, &count, nullptr) != PDH_MORE_DATA) {
+            return out;
+        }
+        std::vector<std::uint64_t> buffer(bytes / sizeof(std::uint64_t) + 1);  // aligned storage
+        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+        if (PdhGetFormattedCounterArrayW(counter, format, &bytes, &count, items) != ERROR_SUCCESS) {
+            return out;
+        }
+        out.reserve(count);
+        for (DWORD i = 0; i < count; ++i) {
+            const auto status = items[i].FmtValue.CStatus;
+            if (status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA) {
+                continue;
+            }
+            std::string name = utf8(items[i].szName);
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            out.emplace_back(std::move(name), items[i].FmtValue.doubleValue);
+        }
+        return out;
+    }
+
+    std::vector<GpuReading> sample() {
+        std::vector<GpuReading> out;
+        out.reserve(adapters.size());
+        for (const auto& a : adapters) {
+            out.push_back({a.name, std::nullopt, std::nullopt, a.dedicated_total});
+        }
+        if (!query || PdhCollectQueryData(query) != ERROR_SUCCESS) {
+            return out;
+        }
+        const auto engines = values(engine);
+        const auto busy = gpu_usage_by_adapter(engines);
+        const auto used = values(memory);
+        for (std::size_t i = 0; i < adapters.size(); ++i) {
+            const auto& luid = adapters[i].luid;
+            if (!engines.empty()) {
+                double top = 0;  // an adapter with no busy engine listed is idle
+                for (const auto& [key, value] : busy) {
+                    if (key.rfind(luid, 0) == 0) {
+                        top = std::max(top, value);
+                    }
+                }
+                out[i].usage_percent = top;
+            }
+            for (const auto& [key, value] : used) {
+                if (key.rfind(luid, 0) == 0) {
+                    out[i].dedicated_used = out[i].dedicated_used.value_or(0) + static_cast<std::uint64_t>(value);
+                }
+            }
+        }
+        return out;
+    }
+};
+
+WindowsSource::WindowsSource() : gpus_(std::make_unique<Gpus>()) {}
+WindowsSource::~WindowsSource() = default;
+
 RawReadings WindowsSource::sample() {
     return {std::chrono::steady_clock::now(), std::chrono::system_clock::now(),
-            cpu_times(), memory(), battery(), adapter_counters()};
+            cpu_times(), memory(), battery(), adapter_counters(), gpus_->sample()};
 }
 
 SystemInfo WindowsSource::system_info() {

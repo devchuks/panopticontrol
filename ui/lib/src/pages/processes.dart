@@ -1,5 +1,5 @@
 // Processes, as in the mock-up: filter box with "N shown · M total", a table with
-// Name / CPU / Memory / Disk / Network / Publisher, and a warning card for unsigned programs.
+// Name / CPU / RAM / Disk / Network / Publisher, and a warning card for unsigned programs.
 // Also from the UI plan: tree view and a details card. View only; actions come in batch 9.
 // The table is virtualised (fixed row height): only the rows on screen are built.
 
@@ -35,14 +35,29 @@ class _ProcessesPageState extends State<ProcessesPage> {
     super.dispose();
   }
 
-  void _sortBy(_Sort s) => setState(() {
-        if (_sort == s) {
-          _descending = !_descending;
-        } else {
-          _sort = s;
-          _descending = s != _Sort.name;
-        }
-      });
+  // The page is rebuilt from scratch each time it comes back on screen, so the sort is kept in the
+  // route's PageStorage (Flutter's per-screen scratch space) instead of only in this State.
+  static const _sortKey = 'processes.sort';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final saved = PageStorage.maybeOf(context)?.readState(context, identifier: _sortKey);
+    if (saved is (_Sort, bool)) {
+      _sort = saved.$1;
+      _descending = saved.$2;
+    }
+  }
+
+  void _setSort(_Sort sort, bool descending) {
+    setState(() {
+      _sort = sort;
+      _descending = descending;
+    });
+    PageStorage.maybeOf(context)?.writeState(context, (sort, descending), identifier: _sortKey);
+  }
+
+  void _sortBy(_Sort s) => _sort == s ? _setSort(s, !_descending) : _setSort(s, s != _Sort.name);
 
   List<Json> _all() => ((widget.service.processes?['processes'] as List?) ?? const []).cast<Map<String, dynamic>>();
 
@@ -94,7 +109,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
           ChipButton(
             label: 'Tree',
             selected: _sort == _Sort.tree,
-            onTap: () => setState(() => _sort = _sort == _Sort.tree ? _Sort.cpu : _Sort.tree),
+            onTap: () => _sort == _Sort.tree ? _setSort(_Sort.cpu, true) : _setSort(_Sort.tree, _descending),
           ),
           const SizedBox(width: 8),
           Text('${rows.length} shown · ${all.length} total', style: smallStyle(context)),
@@ -103,7 +118,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
         TableHeader([
           TableColumn('Name', _flex[0], onTap: () => _sortBy(_Sort.name), sorted: _sorted(_Sort.name)),
           TableColumn('CPU', _flex[1], onTap: () => _sortBy(_Sort.cpu), sorted: _sorted(_Sort.cpu)),
-          TableColumn('Memory', _flex[2], onTap: () => _sortBy(_Sort.memory), sorted: _sorted(_Sort.memory)),
+          TableColumn('RAM', _flex[2], onTap: () => _sortBy(_Sort.memory), sorted: _sorted(_Sort.memory)),
           TableColumn('Disk', _flex[3]),
           TableColumn('Network', _flex[4]),
           TableColumn('Publisher', _flex[5], onTap: () => _sortBy(_Sort.publisher), sorted: _sorted(_Sort.publisher)),
@@ -211,7 +226,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
           item('Parent', '${r['parent']}'),
           item('Started', started == null ? '—' : formatTime(started)),
           item('CPU', formatPercent(r['cpu_percent'] as num?, digits: 1)),
-          item('Memory', formatBytes(r['ram_bytes'] as num?)),
+          item('RAM', formatBytes(r['ram_bytes'] as num?)),
         ]),
         item('Path', path.isEmpty ? 'not checked yet' : path),
         const ComesIn(9, what: 'Command line, open files, and ending a process'),

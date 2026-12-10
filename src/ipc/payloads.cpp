@@ -45,12 +45,20 @@ json to_json(const Reading& r) {
                             {"receive_bytes_per_second", optional_value(a.receive_bytes_per_second)},
                             {"send_bytes_per_second", optional_value(a.send_bytes_per_second)}});
     }
+    json gpus = json::array();
+    for (const auto& g : r.gpus) {
+        gpus.push_back({{"name", g.name},
+                        {"usage_percent", optional_value(g.usage_percent)},
+                        {"dedicated_used", optional_value(g.dedicated_used)},
+                        {"dedicated_total", g.dedicated_total}});
+    }
     return json{{"cpu_percent", optional_value(r.cpu_percent)},
                 {"memory", memory_json(r.memory)},
                 {"battery_percent", optional_value(r.battery_percent)},
                 {"receive_bytes_per_second", optional_value(r.receive_bytes_per_second)},
                 {"send_bytes_per_second", optional_value(r.send_bytes_per_second)},
-                {"adapters", adapters}};
+                {"adapters", adapters},
+                {"gpus", gpus}};
 }
 
 json to_json(const SystemInfo& info) {

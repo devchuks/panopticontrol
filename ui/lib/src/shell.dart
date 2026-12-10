@@ -85,6 +85,7 @@ class _ShellState extends State<Shell> {
       // Ctrl+1 … Ctrl+9 jump to the first nine pages (UI plan, section 8).
       for (var i = 0; i < 9; i++)
         SingleActivator(LogicalKeyboardKey(LogicalKeyboardKey.digit1.keyId + i), control: true): () => _go(i),
+      const SingleActivator(LogicalKeyboardKey.f5): widget.service.refresh,
     };
     return CallbackShortcuts(
       bindings: shortcuts,
@@ -93,7 +94,7 @@ class _ShellState extends State<Shell> {
         child: Scaffold(
           body: Column(
             children: [
-              const _TopBar(),
+              _TopBar(service: widget.service),
               Expanded(
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -126,7 +127,8 @@ class _ShellState extends State<Shell> {
 
 /// App name, the search/command box (works from batch 3), alerts bell.
 class _TopBar extends StatelessWidget {
-  const _TopBar();
+  const _TopBar({required this.service});
+  final ServiceConnection service;
 
   @override
   Widget build(BuildContext context) {
@@ -167,7 +169,19 @@ class _TopBar extends StatelessWidget {
             ),
           ),
         ),
-        const SizedBox(width: 14),
+        const SizedBox(width: 10),
+        Tooltip(
+          message: 'Refresh now (F5)',
+          child: InkWell(
+            borderRadius: BorderRadius.circular(radius),
+            onTap: service.refresh,
+            child: Padding(
+              padding: const EdgeInsets.all(3),
+              child: Icon(Icons.refresh, size: 18, color: p.textSecondary, semanticLabel: 'Refresh'),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
         Tooltip(
           message: 'No alerts (alerts come in batch 7)',
           child: Icon(Icons.notifications_none, size: 18, color: p.textSecondary),

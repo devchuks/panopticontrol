@@ -48,6 +48,10 @@ void main() {
       'receive_bytes_per_second': 2048,
       'send_bytes_per_second': 0,
       'adapters': [{}],
+      'gpus': [
+        {'name': 'Example NVIDIA chip', 'usage_percent': 41.2, 'dedicated_used': 0, 'dedicated_total': 0},
+        {'name': 'Example AMD chip', 'usage_percent': 3.0, 'dedicated_used': 0, 'dedicated_total': 0},
+      ],
     });
     t.event('status', {'private_bytes': 6 * 1024 * 1024, 'cpu_percent': 0.05, 'uptime_seconds': 125});
     await tester.pump();
@@ -55,7 +59,10 @@ void main() {
     expect(find.text('8.0 GB'), findsOneWidget);
     expect(find.textContaining('not reported by this PC', findRichText: true), findsOneWidget);
     expect(find.textContaining('This app: service 6.0 MB, window 90.0 MB'), findsOneWidget);
-    expect(find.textContaining('GPU'), findsWidgets); // placeholder card from the mock-up
+    expect(find.text('GPUs'), findsOneWidget);
+    expect(find.text('41%'), findsOneWidget); // the busiest GPU
+    expect(find.textContaining('NVIDIA 41% · AMD 3%'), findsOneWidget);
+    expect(find.text('RAM'), findsOneWidget);
     expect(find.textContaining('Alerts'), findsWidgets);
     expect(find.text('Service running'), findsOneWidget);
   });
@@ -92,6 +99,42 @@ void main() {
     await tester.pump();
     expect(find.text('Parent'), findsOneWidget);
     expect(find.text(r'C:\Apps\explorer.exe'), findsOneWidget);
+  });
+
+  testWidgets('processes page keeps its sort when you come back to it', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome();
+    await tester.tap(find.text('Processes'));
+    await tester.pump();
+    t.event('processes', {
+      'processes': [process(100, 'b.exe', cpu: 9.0), process(200, 'a.exe', cpu: 1.0)],
+    });
+    await tester.pump();
+    List<String> names() => tester.widgetList<Text>(find.byType(Text)).map((w) => w.data).whereType<String>()
+        .where((d) => d.endsWith('.exe')).toList();
+    expect(names(), ['b.exe', 'a.exe']); // CPU, highest first
+    await tester.tap(find.text('Name'));
+    await tester.pump();
+    expect(names(), ['a.exe', 'b.exe']);
+
+    await tester.tap(find.text('Overview'));
+    await tester.pump();
+    await tester.tap(find.text('Processes'));
+    await tester.pump();
+    expect(names(), ['a.exe', 'b.exe']); // still by name
+  });
+
+  testWidgets('refresh asks the service for readings now and reloads system info', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome(methods: const ['system_info', 'process_history', 'status', 'refresh']);
+    await tester.tap(find.byTooltip('Refresh now (F5)'));
+    await tester.pump();
+    final requests = t.ofType('request');
+    expect(requests.map((r) => r['method']).toSet(), {'system_info', 'refresh'});
+    for (final r in requests) {
+      t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': <String, dynamic>{}});
+    }
+    await tester.pump();
   });
 
   testWidgets('system info is requested and shown', (tester) async {

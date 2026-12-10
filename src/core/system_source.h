@@ -26,6 +26,14 @@ struct AdapterCounters {
     std::uint64_t sent;
 };
 
+// One graphics adapter. Usage needs two counter readings, so it is empty on the first sample.
+struct GpuReading {
+    std::string name;
+    std::optional<double> usage_percent;
+    std::optional<std::uint64_t> dedicated_used;  // its own video memory in use, bytes
+    std::uint64_t dedicated_total = 0;
+};
+
 struct RawReadings {
     std::chrono::steady_clock::time_point captured_at;
     std::chrono::system_clock::time_point wall_time;
@@ -34,6 +42,7 @@ struct RawReadings {
     std::optional<unsigned> battery_percent;
     // Empty if there are no active adapters or enumeration failed.
     std::vector<AdapterCounters> adapters;
+    std::vector<GpuReading> gpus;
 };
 
 struct SystemInfo {

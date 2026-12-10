@@ -54,6 +54,19 @@ class ServiceConnection extends ChangeNotifier {
   final memory = History(historyPoints);
   final download = History(historyPoints);
   final upload = History(historyPoints);
+  final gpus = <String, History>{}; // by adapter name, busiest engine %
+
+  /// Asks the service to take readings now (the top bar's refresh button) and reloads system info.
+  /// Older services without "refresh" just reload system info.
+  Future<void> refresh() async {
+    if (!_greeted) return;
+    systemInfo = null;
+    final work = <Future<void>>[loadSystemInfo()];
+    if (offeredMethods.contains('refresh')) {
+      work.add(request('refresh').then((_) {}, onError: (_) {}));
+    }
+    await Future.wait(work);
+  }
 
   bool _greeted = false;
   Set<String> _wanted = {'status'}; // the status bar always wants "status"
@@ -161,6 +174,10 @@ class ServiceConnection extends ChangeNotifier {
         memory.add(mem == null ? null : 100.0 * (mem['used'] as num) / (mem['total'] as num));
         download.add((data['receive_bytes_per_second'] as num?)?.toDouble());
         upload.add((data['send_bytes_per_second'] as num?)?.toDouble());
+        for (final g in (data['gpus'] as List?) ?? const []) {
+          final name = (g as Map)['name'] as String;
+          gpus.putIfAbsent(name, () => History(historyPoints)).add((g['usage_percent'] as num?)?.toDouble());
+        }
       case 'processes':
         processes = data;
       case 'status':

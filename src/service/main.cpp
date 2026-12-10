@@ -239,8 +239,13 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     auto last_sample_at = started;
 
     ipc::Hub hub(
-        {"readings", "processes", "status"}, {"system_info", "process_history", "status"},
+        {"readings", "processes", "status"}, {"system_info", "process_history", "status", "refresh"},
         [&](const std::string& method, const nlohmann::json&) -> nlohmann::json {
+            if (method == "refresh") {
+                // The window's refresh button: take readings now instead of at the next 5 s tick.
+                stop.wake();
+                return nlohmann::json::object();
+            }
             if (method == "system_info") {
                 return system_info_json;
             }
@@ -304,12 +309,19 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
 
     ThreadPool pool(4, 8);
     std::optional<std::future<void>> pending;
+    auto last_poll = std::chrono::steady_clock::now() - 1h;
     while (!stop.requested()) {
+        // A refresh may wake the loop early, but readings are never taken more than once a second.
+        const auto since = std::chrono::steady_clock::now() - last_poll;
+        if (since < 1s && stop.wait_for(1s - since)) {
+            break;
+        }
         if (pending && pending->wait_for(0s) == std::future_status::ready) {
             pending->get();
             pending.reset();
         }
         if (!pending) {
+            last_poll = std::chrono::steady_clock::now();
             pending = pool.try_submit([&] {
                 const auto result = readings.poll();
                 if (checking && checking->result.wait_for(0s) == std::future_status::ready) {

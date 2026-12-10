@@ -1,5 +1,5 @@
 // Overview, section for section as in docs/mockup-v2.html:
-//   Yesterday summary · CPU / GPU / Memory / Network cards · Disk + Battery · Alerts + Recent.
+//   Yesterday summary · CPU / GPUs / RAM / Network cards · Disk + Battery · Alerts + Recent.
 // Live where batches 1–2 measure it; "—" plus the batch that fills it everywhere else.
 
 import 'package:flutter/material.dart';
@@ -43,7 +43,7 @@ class OverviewPage extends StatelessWidget {
           Text(waiting, style: smallStyle(context)),
         ],
         const SizedBox(height: 10),
-        // CPU · GPU · Memory · Network
+        // CPU · GPUs · RAM · Network
         CardRow([
           MetricCard(
             label: 'CPU',
@@ -53,15 +53,9 @@ class OverviewPage extends StatelessWidget {
             detail: '— °C (temperature in batch 6)',
             chart: Sparkline(service.cpu.values),
           ),
-          const MetricCard(
-            label: 'GPU',
-            value: '',
-            valueWidget: NotYet(),
-            detail: 'Usage and temperature in batch 6',
-            chart: EmptyChart(),
-          ),
+          _GpusCard(service: service),
           MetricCard(
-            label: 'Memory',
+            label: 'RAM',
             value: mem == null ? '' : formatBytes(mem['used'] as num),
             valueWidget: mem == null ? const NotYet() : null,
             detail: mem == null ? null : 'of ${formatBytes(mem['total'] as num)}',
@@ -126,6 +120,50 @@ class OverviewPage extends StatelessWidget {
           ),
         ]),
       ],
+    );
+  }
+}
+
+/// Both graphics chips (on a laptop usually the built-in one and the gaming one): busy % each,
+/// the busiest one's sparkline. Temperatures and clocks come in batch 6.
+class _GpusCard extends StatelessWidget {
+  const _GpusCard({required this.service});
+  final ServiceConnection service;
+
+  static String _short(String name) {
+    final n = name.toUpperCase();
+    if (n.contains('NVIDIA')) return 'NVIDIA';
+    if (n.contains('AMD') || n.contains('RADEON')) return 'AMD';
+    if (n.contains('INTEL')) return 'Intel';
+    return name.split(' ').first;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final gpus = ((service.readings?['gpus'] as List?) ?? const []).cast<Map>();
+    if (gpus.isEmpty) {
+      return MetricCard(
+        label: 'GPUs',
+        value: '',
+        valueWidget: const NotYet(),
+        detail: service.readings == null ? null : 'Not reported by this service',
+        chart: const EmptyChart(),
+      );
+    }
+    Map busiest = gpus.first;
+    for (final g in gpus) {
+      if (((g['usage_percent'] as num?) ?? -1) > ((busiest['usage_percent'] as num?) ?? -1)) busiest = g;
+    }
+    final top = busiest['usage_percent'] as num?;
+    final parts = [
+      for (final g in gpus) '${_short(g['name'] as String)} ${formatPercent(g['usage_percent'] as num?)}',
+    ];
+    return MetricCard(
+      label: gpus.length == 1 ? 'GPU' : 'GPUs',
+      value: formatPercent(top),
+      valueWidget: top == null ? const NotYet() : null,
+      detail: '${parts.join(' · ')} (temps in batch 6)',
+      chart: Sparkline(service.gpus[busiest['name']]?.values ?? const [], maxValue: 100),
     );
   }
 }
