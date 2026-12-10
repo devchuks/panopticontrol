@@ -45,10 +45,11 @@ add_library(panopticore STATIC
   src/ipc/protocol.cpp
   src/ipc/hub.cpp
   src/ipc/payloads.cpp
+  src/ipc/file_index_api.cpp
 )
 if(WIN32)
   target_sources(panopticore PRIVATE
-    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp
+    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp src/platform/windows_volume.cpp
     src/platform/pipe_security_win.cpp src/platform/pipe_server_win.cpp src/platform/pipe_client_win.cpp
     src/platform/tray_win.cpp)
   target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi pdh shell32 user32 winmm wintrust)

@@ -18,12 +18,15 @@
 #ifdef _WIN32
 #include "core/history_store.h"
 #include "core/thread_pool.h"
+#include "core/mft_scan.h"
+#include "ipc/file_index_api.h"
 #include "ipc/hub.h"
 #include "ipc/payloads.h"
 #include "platform/pipe_server_win.h"
 #include "platform/tray_win.h"
 #include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
+#include "platform/windows_volume.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -174,7 +177,72 @@ std::wstring find_window_exe() {
 struct Options {
     bool show_processes = false;
     bool tray = true;
+    bool index_once = false;  // --index: build the C: file list once, print timings, exit
 };
+
+// How much memory the file list may take: the self-check's soft limit, minus what the service
+// already uses, minus a margin for everything else.
+std::uint64_t index_headroom() {
+    const std::uint64_t limit = pc::Limits{}.max_private_bytes;
+    const std::uint64_t used = pc::platform::sample_own_process().private_bytes;
+    const std::uint64_t margin = 15 * mib;
+    return used + margin >= limit ? 0 : limit - used - margin;
+}
+
+// One-shot benchmark for docs/BUDGET.md: scan C:, then time some searches.
+void index_once(pc::RotatingLog& log) {
+    using namespace pc;
+    using Clock = std::chrono::steady_clock;
+    platform::WindowsVolume volume('C');
+    ScanOptions options;
+    options.max_index_bytes = index_headroom();
+    std::printf("Reading the C: file table (read-only)...\n");
+    const auto before = platform::sample_own_process().private_bytes;
+    auto out = scan_mft(volume, options, {}, [](const ScanProgress& p) {
+        std::printf("\r  %llu / %llu records", static_cast<unsigned long long>(p.records_done),
+                    static_cast<unsigned long long>(p.records_total));
+    });
+    std::printf("\n");
+    if (!out.index) {
+        std::printf("Failed: %s\n", out.error.c_str());
+        log.warn("index: " + out.error);
+        return;
+    }
+    const auto& ix = *out.index;
+    const auto& st = out.stats;
+    const auto after = platform::sample_own_process().private_bytes;
+    std::printf("Records: %llu slots, %llu in use, %llu damaged, %llu extension; MFT in %llu pieces, %.1f MB read\n",
+                static_cast<unsigned long long>(st.records_total), static_cast<unsigned long long>(st.records_in_use),
+                static_cast<unsigned long long>(st.damaged), static_cast<unsigned long long>(st.extension_records),
+                static_cast<unsigned long long>(st.extents), st.bytes_read / 1048576.0);
+    std::printf("Time: read %.2f s, parse and build %.2f s\n", st.read_seconds, st.parse_seconds);
+    std::printf("Index: %llu files, %llu folders, %.1f MB (%.1f bytes per file); service private memory %.1f -> %.1f MB\n",
+                static_cast<unsigned long long>(ix.file_count()), static_cast<unsigned long long>(ix.dir_count()),
+                ix.memory_bytes() / 1048576.0, static_cast<double>(ix.memory_bytes()) / std::max<std::uint64_t>(1, ix.entry_count()),
+                before / 1048576.0, after / 1048576.0);
+    const auto root = ix.dir_info(ix.root());
+    std::printf("C: total: %.2f GB, %.2f GB on disk\n", root.size / 1073741824.0, root.allocated / 1073741824.0);
+    std::vector<double> times;
+    for (auto text : {"report", "setup", "microsoft", "zzzzqq", "node_modules", ".dll", "photo", "a", "windows",
+                      "cache", "driver", "update", "backup", "music", "video", "program", "dat", "index", "system", "x"}) {
+        SearchQuery q;
+        q.text = text;
+        const auto t0 = Clock::now();
+        (void)ix.search(q);
+        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    }
+    std::sort(times.begin(), times.end());
+    std::printf("Search (20 queries): median %.1f ms, slowest %.1f ms\n", times[times.size() / 2], times.back());
+    std::printf("Biggest files:\n");
+    for (auto id : ix.biggest_files(ix.root(), 5)) {
+        std::printf("  %8.2f GB  %s\n", ix.info(id).allocated / 1073741824.0, ix.path(id).c_str());
+    }
+    std::printf("Top-level folders:\n");
+    for (auto id : ix.children(ix.root(), 8)) {
+        std::printf("  %8.2f GB  %s\n", ix.info(id).allocated / 1073741824.0, ix.path(id).c_str());
+    }
+    log.info("index: " + std::to_string(ix.file_count()) + " files, " + std::to_string(ix.memory_bytes() / 1048576) + " MB");
+}
 
 void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log,
                       const Options& options) {
@@ -239,9 +307,32 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     platform::ProcessSample last_sample = platform::sample_own_process();
     auto last_sample_at = started;
 
+    // Workers for readings, signature checks and file-list scans.
+    ThreadPool pool(4, 8);
+
+    // The Search and Space pages (batch 3): the C: file list, built on request.
+    ipc::Hub* hub_for_index = nullptr;
+    std::mutex hub_for_index_mutex;
+    ipc::FileIndexApi::Options index_options;
+    index_options.memory_headroom = index_headroom;
+    index_options.elevated = platform::process_is_elevated();
+    ipc::FileIndexApi index_api(
+        pool, [] { return std::make_unique<platform::WindowsVolume>('C'); }, index_options,
+        [&](const nlohmann::json& st) {
+            std::lock_guard lock(hub_for_index_mutex);
+            if (hub_for_index && hub_for_index->has_subscribers(ipc::FileIndexApi::topic)) {
+                hub_for_index->publish(ipc::FileIndexApi::topic, st);
+            }
+        });
+    std::vector<std::string> methods{"system_info", "process_history", "status", "refresh"};
+    methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
+
     ipc::Hub hub(
-        {"readings", "processes", "status"}, {"system_info", "process_history", "status", "refresh"},
-        [&](const std::string& method, const nlohmann::json&) -> nlohmann::json {
+        {"readings", "processes", "status", ipc::FileIndexApi::topic}, methods,
+        [&](const std::string& method, const nlohmann::json& params) -> nlohmann::json {
+            if (index_api.handles(method)) {
+                return index_api.handle(method, params);
+            }
             if (method == "refresh") {
                 // The window's refresh button: take readings now instead of at the next 5 s tick.
                 stop.wake();
@@ -260,6 +351,10 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
             std::lock_guard lock(status_mutex);
             return ipc::to_json(status);
         });
+    {
+        std::lock_guard lock(hub_for_index_mutex);
+        hub_for_index = &hub;
+    }
     platform::PipeServer pipe(hub, {}, [&log](const std::string& line) { log.warn(line); });
     if (std::string error; !pipe.start(error)) {
         // The collector still works without the pipe; the window just can't connect.
@@ -308,7 +403,6 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         return ipc::to_json(status);
     };
 
-    ThreadPool pool(4, 8);
     std::optional<std::future<void>> pending;
     auto last_poll = std::chrono::steady_clock::now() - 1h;
     while (!stop.requested()) {
@@ -366,6 +460,11 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
             });
         }
         stop.wait_for(5s);
+    }
+    index_api.cancel_and_wait();  // a scan in progress stops at its next read
+    {
+        std::lock_guard lock(hub_for_index_mutex);
+        hub_for_index = nullptr;
     }
     pool.close();
     if (pending) {
@@ -440,9 +539,16 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
                 options.show_processes = true;
             } else if (arg == "--no-tray") {
                 options.tray = false;
+            } else if (arg == "--index") {
+                options.index_once = true;
             }
         }
-        collect_readings(data, stop, log, options);
+        if (options.index_once) {
+            index_once(log);
+            stop.request(exit_code::ok);
+        } else {
+            collect_readings(data, stop, log, options);
+        }
 #endif
         code = stop.wait();
         self_check.stop();
