@@ -32,7 +32,7 @@ final pages = <PageInfo>[
       topics: {'readings'}, builder: (s) => OverviewPage(service: s)),
   PageInfo('Monitor', 'Processes', Icons.list_alt_outlined,
       topics: {'processes'}, builder: (s) => ProcessesPage(service: s)),
-  PageInfo('Monitor', 'Hardware', Icons.thermostat_outlined, builder: (s) => HardwarePage(service: s)),
+  PageInfo('Monitor', 'Hardware', Icons.thermostat_outlined, topics: {'readings'}, builder: (s) => HardwarePage(service: s)),
   PageInfo('Monitor', 'Network', Icons.wifi, topics: {'readings'}, builder: (s) => NetworkPage(service: s)),
   PageInfo('Storage', 'Space', Icons.storage_outlined, builder: (_) => const SpacePage()),
   const PageInfo('Storage', 'Search', Icons.search, batch: 3,

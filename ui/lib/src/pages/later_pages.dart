@@ -30,7 +30,11 @@ class _HardwarePageState extends State<HardwarePage> {
   Widget build(BuildContext context) {
     final info = widget.service.systemInfo;
     final cpuName = (info?['cpu'] as String?)?.trim();
-    final gpus = List<String>.from(info?['graphics'] as List? ?? const []);
+    // Live GPU readings (usage, VRAM) when the service sends them; otherwise just the names.
+    final live = ((widget.service.readings?['gpus'] as List?) ?? const []).cast<Map>();
+    final gpus = live.isNotEmpty
+        ? [for (final g in live) g['name'] as String]
+        : List<String>.from(info?['graphics'] as List? ?? const []);
     const cores = 8; // per-core temperature bars as in the mock-up; the real count comes with the sensors
     final p = context.palette;
 
@@ -57,11 +61,29 @@ class _HardwarePageState extends State<HardwarePage> {
       ],
     ]);
 
+    Widget gpuExtra(int i) {
+      final g = i < live.length ? live[i] : null;
+      final used = g?['dedicated_used'] as num?;
+      final total = g?['dedicated_total'] as num?;
+      final vram = used == null || total == null || total == 0 ? '—' : '${formatBytes(used)} / ${formatBytes(total)}';
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (g != null) ...[
+          Sparkline(widget.service.gpus[g['name']]?.values ?? const [], maxValue: 100),
+          const SizedBox(height: 4),
+        ],
+        Text('Usage ${g?['usage_percent'] == null ? '—' : formatPercent(g!['usage_percent'] as num)} · VRAM $vram · Clock — · Driver —',
+            style: smallStyle(context)),
+      ]);
+    }
+
     return ListView(padding: _pagePadding, children: [
       CardRow([
         sensorCard('CPU · ${cpuName == null || cpuName.isEmpty ? 'processor' : cpuName}', extra: coreBars),
-        sensorCard('GPU · ${gpus.isEmpty ? 'graphics' : gpus.first}',
-            extra: Text('Usage — · Clock — · VRAM — · Driver —', style: smallStyle(context))),
+      ]),
+      const SizedBox(height: 8),
+      CardRow([
+        if (gpus.isEmpty) sensorCard('GPU · graphics', extra: gpuExtra(0)),
+        for (final (i, name) in gpus.indexed) sensorCard('GPU · $name', extra: gpuExtra(i)),
       ]),
       const SizedBox(height: 8),
       const CardRow([

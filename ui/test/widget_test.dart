@@ -242,4 +242,27 @@ void main() {
     expect(find.text('GPU'), findsOneWidget);
     expect(find.text('NVIDIA'), findsNothing);
   });
+
+  testWidgets('hardware page shows each GPU with live usage and VRAM', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome();
+    await tester.tap(find.text('Hardware'));
+    await tester.pump();
+    expect(t.ofType('subscribe').last['topics'], contains('readings'));
+    t.event('readings', {
+      'gpus': [
+        {'name': 'Example NVIDIA chip', 'usage_percent': 93.0, 'dedicated_used': 4 * 1024 * 1024 * 1024, 'dedicated_total': 8 * 1024 * 1024 * 1024},
+        {'name': 'Example AMD chip', 'usage_percent': 1.0, 'dedicated_used': null, 'dedicated_total': 0},
+      ],
+    });
+    await tester.pump();
+    expect(find.text('GPU · Example NVIDIA chip'), findsOneWidget);
+    expect(find.text('GPU · Example AMD chip'), findsOneWidget);
+    expect(find.textContaining('Usage 93% · VRAM 4.0 GB / 8.0 GB'), findsOneWidget);
+    expect(find.textContaining('Usage 1% · VRAM —'), findsOneWidget);
+    for (final r in t.ofType('request')) {
+      t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': <String, dynamic>{}});
+    }
+    await tester.pump();
+  });
 }
