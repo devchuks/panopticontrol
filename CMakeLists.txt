@@ -33,12 +33,14 @@ add_library(panopticore STATIC
   src/core/self_check.cpp
   src/core/thread_pool.cpp
   src/core/reading_loop.cpp
+  src/core/process_monitor.cpp
   src/core/history_store.cpp
   src/core/sqlite_file_limit.cpp
 )
 if(WIN32)
-  target_sources(panopticore PRIVATE src/platform/platform_win.cpp src/platform/windows_source.cpp)
-  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi user32 winmm)
+  target_sources(panopticore PRIVATE
+    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp)
+  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi user32 winmm wintrust)
   # Windows 10+ APIs, no min/max macros, no rarely used headers.
   target_compile_definitions(panopticore PUBLIC
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)

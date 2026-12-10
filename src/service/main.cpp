@@ -13,12 +13,16 @@
 #include <exception>
 #include <new>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include "core/history_store.h"
 #include "core/thread_pool.h"
+#include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
 
+#include <algorithm>
+#include <ctime>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -86,11 +90,66 @@ void print_reading(const pc::Reading& reading) {
     std::fflush(stdout);
 }
 
-void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log) {
+const char* signature_label(pc::SignatureStatus status) {
+    switch (status) {
+    case pc::SignatureStatus::pending: return "checking signature";
+    case pc::SignatureStatus::signed_file: return "signed";
+    case pc::SignatureStatus::unsigned_file: return "no signature found";
+    case pc::SignatureStatus::unavailable: return "signature unavailable";
+    }
+    return "signature unavailable";
+}
+
+std::string process_ram(const pc::ProcessUsage& process) {
+    const auto memory = process.ram_bytes
+        ? std::optional<double>{static_cast<double>(*process.ram_bytes) / static_cast<double>(mib)}
+        : std::nullopt;
+    return format_value(memory, " MiB");
+}
+
+void print_processes(const pc::ProcessPoll& processes) {
+    if (processes.tree.empty()) {
+        std::puts("Process list unavailable.");
+        return;
+    }
+    std::printf("\nRunning processes (%zu)\n", processes.tree.size());
+    for (const auto& row : processes.tree) {
+        const auto indent = static_cast<int>(2 * std::min(row.depth, std::size_t{12}));
+        std::printf("%*s%u %s | CPU %s | RAM %s | %s", indent, "", row.id.pid,
+                    row.name.c_str(), format_value(row.cpu_percent, "%").c_str(),
+                    process_ram(row).c_str(), signature_label(row.signature.status));
+        if (!row.signature.path.empty()) {
+            std::printf(" | %s", row.signature.path.c_str());
+        }
+        std::puts("");
+    }
+    std::fflush(stdout);
+}
+
+void print_process_history(const std::vector<pc::ProcessMinute>& recent) {
+    for (const auto& minute : recent) {
+        const auto time = static_cast<std::time_t>(minute.start);
+        std::tm local{};
+        char stamp[24]{};
+        if (localtime_s(&local, &time) == 0) {
+            std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M", &local);
+        }
+        std::printf("\nSaved CPU and RAM leaders %s\n", stamp);
+        for (const auto& row : minute.leaders) {
+            std::printf("  %u %s | CPU %s | RAM %s\n", row.id.pid, row.name.c_str(),
+                        format_value(row.cpu_percent, "%").c_str(), process_ram(row).c_str());
+        }
+    }
+}
+
+void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log,
+                      bool show_processes) {
     using namespace pc;
     using namespace std::chrono_literals;
     WindowsSource source;
     ReadingLoop readings(source);
+    WindowsProcessSource process_source;
+    ProcessMonitor processes(process_source);
     std::unique_ptr<HistoryStore> history;
     const auto history_unavailable = [&](const std::runtime_error& error) {
         log.warn(std::string("history unavailable: ") + error.what());
@@ -98,16 +157,26 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     };
     try {
         history = std::make_unique<HistoryStore>(data.root() / "history.sqlite3");
+        if (show_processes) {
+            print_process_history(history->recent_process_minutes());
+        }
     } catch (const std::runtime_error& error) {
         history_unavailable(error);
+        history.reset();
     }
 
-    const auto save = [&](const std::optional<MinuteBucket>& bucket) {
-        if (!history || !bucket) {
+    const auto save = [&](const std::optional<MinuteBucket>& bucket,
+                          const std::optional<ProcessMinute>& process_minute) {
+        if (!history || (!bucket && !process_minute)) {
             return;
         }
         try {
-            history->append(*bucket);
+            if (bucket) {
+                history->append(*bucket);
+            }
+            if (process_minute) {
+                history->append_processes(*process_minute);
+            }
             const auto now = std::chrono::floor<std::chrono::seconds>(
                 std::chrono::system_clock::now()).time_since_epoch().count();
             history->maintain(now);
@@ -117,6 +186,11 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         }
     };
 
+    struct SignatureCheck {
+        ProcessId id;
+        std::future<ProcessSignature> result;
+    };
+    std::optional<SignatureCheck> checking;
     print_system_info(source.system_info());
     ThreadPool pool(4, 8);
     std::optional<std::future<void>> pending;
@@ -128,8 +202,26 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         if (!pending) {
             pending = pool.try_submit([&] {
                 const auto result = readings.poll();
+                if (checking && checking->result.wait_for(0s) == std::future_status::ready) {
+                    processes.accept_signature(checking->id, checking->result.get());
+                    checking.reset();
+                }
+                const auto process_result = processes.poll();
                 print_reading(result.current);
-                save(result.completed);
+                if (show_processes) {
+                    print_processes(process_result);
+                    if (!checking) {
+                        if (const auto id = processes.next_signature()) {
+                            auto task = std::make_shared<std::packaged_task<ProcessSignature()>>(
+                                [&process_source, id = *id] { return process_source.signature(id); });
+                            auto checked = task->get_future();
+                            if (pool.try_submit([task] { (*task)(); })) {
+                                checking.emplace(SignatureCheck{*id, std::move(checked)});
+                            }
+                        }
+                    }
+                }
+                save(result.completed, process_result.completed);
             });
         }
         stop.wait_for(5s);
@@ -138,14 +230,14 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     if (pending) {
         pending->get();
     }
-    save(readings.flush());
+    save(readings.flush(), processes.flush());
 }
 
 #endif
 
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
     using namespace pc;
 
     // 1. Only one copy. Checked before anything else, so a second copy touches nothing.
@@ -195,7 +287,8 @@ int main() {
                     data.root().string().c_str());
 
 #ifdef _WIN32
-        collect_readings(data, stop, log);
+        const bool show_processes = argc > 1 && std::string_view(argv[1]) == "--processes";
+        collect_readings(data, stop, log, show_processes);
 #endif
         code = stop.wait();
         self_check.stop();

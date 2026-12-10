@@ -46,6 +46,13 @@ public:
         check(db_, sqlite3_bind_double(stmt_.get(), index, value));
     }
 
+    void text(int index, const std::string& value) {
+        check(db_, sqlite3_bind_text(stmt_.get(), index, value.c_str(),
+                                    static_cast<int>(value.size()), SQLITE_TRANSIENT));
+    }
+
+    void null(int index) { check(db_, sqlite3_bind_null(stmt_.get(), index)); }
+
     bool row() {
         const int result = sqlite3_step(stmt_.get());
         if (result != SQLITE_ROW && result != SQLITE_DONE) {
@@ -56,6 +63,10 @@ public:
 
     sqlite3_int64 get_integer(int column) const { return sqlite3_column_int64(stmt_.get(), column); }
     double get_real(int column) const { return sqlite3_column_double(stmt_.get(), column); }
+    bool is_null(int column) const { return sqlite3_column_type(stmt_.get(), column) == SQLITE_NULL; }
+    std::string get_text(int column) const {
+        return reinterpret_cast<const char*>(sqlite3_column_text(stmt_.get(), column));
+    }
 
     void reset() { check(db_, sqlite3_reset(stmt_.get())); }
 
@@ -97,6 +108,14 @@ std::int64_t align_down(std::int64_t value, int period) {
 }
 
 void prune(sqlite3* db) {
+    exec(db, R"sql(
+        DELETE FROM process_history WHERE (start, pid, started) IN (
+            SELECT start, pid, started FROM process_history ORDER BY start, pid, started LIMIT 128
+        )
+    )sql");
+    if (sqlite3_changes(db) != 0) {
+        return;
+    }
     exec(db, R"sql(
         DELETE FROM history WHERE (resolution, start, metric) IN (
             SELECT resolution, start, metric FROM history
@@ -186,6 +205,15 @@ struct HistoryStore::Impl {
                 PRIMARY KEY(resolution, start, metric)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS history_by_time ON history(start, resolution, metric);
+            CREATE TABLE IF NOT EXISTS process_history(
+                start INTEGER NOT NULL,
+                pid INTEGER NOT NULL,
+                started INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                cpu REAL,
+                ram INTEGER,
+                PRIMARY KEY(start, pid, started)
+            ) WITHOUT ROWID;
         )sql");
     }
 
@@ -222,6 +250,54 @@ struct HistoryStore::Impl {
             prune(db.get());
         }
     }
+
+    void append_processes(const ProcessMinute& minute) {
+        Transaction transaction(db.get());
+        Statement write(db.get(), R"sql(
+            INSERT INTO process_history(start,pid,started,name,cpu,ram) VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(start,pid,started) DO UPDATE SET
+                name=excluded.name,
+                cpu=coalesce(max(process_history.cpu,excluded.cpu),process_history.cpu,excluded.cpu),
+                ram=coalesce(max(process_history.ram,excluded.ram),process_history.ram,excluded.ram)
+        )sql");
+        for (const auto& entry : minute.leaders) {
+            write.integer(1, minute.start);
+            write.integer(2, entry.id.pid);
+            write.integer(3, static_cast<sqlite3_int64>(entry.id.started));
+            write.text(4, entry.name);
+            if (entry.cpu_percent) {
+                write.real(5, *entry.cpu_percent);
+            } else {
+                write.null(5);
+            }
+            if (entry.ram_bytes) {
+                write.integer(6, static_cast<sqlite3_int64>(*entry.ram_bytes));
+            } else {
+                write.null(6);
+            }
+            write.row();
+            write.reset();
+        }
+
+        // A restart in the same minute can add new candidates. Keep only the leaders.
+        Statement trim(db.get(), R"sql(
+            DELETE FROM process_history WHERE start=?1 AND (pid,started) NOT IN (
+                SELECT pid,started FROM (
+                    SELECT pid,started FROM process_history WHERE start=?1 AND cpu IS NOT NULL
+                    ORDER BY cpu DESC,pid,started LIMIT ?2
+                )
+                UNION
+                SELECT pid,started FROM (
+                    SELECT pid,started FROM process_history WHERE start=?1 AND ram IS NOT NULL
+                    ORDER BY ram DESC,pid,started LIMIT ?2
+                )
+            )
+        )sql");
+        trim.integer(1, minute.start);
+        trim.integer(2, static_cast<sqlite3_int64>(leaders_per_metric));
+        trim.row();
+        transaction.commit();
+    }
 };
 
 HistoryStore::HistoryStore(const std::filesystem::path& database, HistoryLimits limits)
@@ -246,6 +322,57 @@ void HistoryStore::maintain(std::int64_t now) {
     constexpr std::int64_t day = static_cast<int>(HistoryResolution::day);
     roll_up(impl_->db.get(), HistoryResolution::minute, HistoryResolution::hour, now - 7 * day);
     roll_up(impl_->db.get(), HistoryResolution::hour, HistoryResolution::day, now - 90 * day);
+    Statement expire(impl_->db.get(), R"sql(
+        DELETE FROM process_history WHERE (start,pid,started) IN (
+            SELECT start,pid,started FROM process_history WHERE start<?1
+            ORDER BY start,pid,started LIMIT 512
+        )
+    )sql");
+    expire.integer(1, now - 7 * day);
+    expire.row();
+}
+
+void HistoryStore::append_processes(const ProcessMinute& minute) {
+    if (minute.leaders.empty()) {
+        return;
+    }
+    impl_->prune_if_needed();
+    try {
+        impl_->append_processes(minute);
+    } catch (const HistoryError& e) {
+        if (e.code() != SQLITE_FULL) {
+            throw;
+        }
+        prune(impl_->db.get());
+        impl_->append_processes(minute);
+    }
+}
+
+std::vector<ProcessMinute> HistoryStore::recent_process_minutes() {
+    Statement query(impl_->db.get(), R"sql(
+        SELECT start,pid,started,name,cpu,ram FROM process_history
+        WHERE start IN (SELECT DISTINCT start FROM process_history ORDER BY start DESC LIMIT 5)
+        ORDER BY start DESC,cpu DESC,ram DESC,pid,started
+    )sql");
+    std::vector<ProcessMinute> minutes;
+    while (query.row()) {
+        const auto start = query.get_integer(0);
+        if (minutes.empty() || minutes.back().start != start) {
+            minutes.push_back({start, {}});
+        }
+        ProcessUsage usage;
+        usage.id = {static_cast<std::uint32_t>(query.get_integer(1)),
+                    static_cast<std::uint64_t>(query.get_integer(2))};
+        usage.name = query.get_text(3);
+        if (!query.is_null(4)) {
+            usage.cpu_percent = query.get_real(4);
+        }
+        if (!query.is_null(5)) {
+            usage.ram_bytes = static_cast<std::uint64_t>(query.get_integer(5));
+        }
+        minutes.back().leaders.push_back(std::move(usage));
+    }
+    return minutes;
 }
 
 std::optional<MetricTotal> HistoryStore::read(HistoryResolution resolution, std::int64_t start,

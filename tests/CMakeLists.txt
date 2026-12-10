@@ -29,6 +29,7 @@ add_executable(panopticontrol_tests
   test_self_check.cpp
   test_thread_pool.cpp
   test_reading_loop.cpp
+  test_process_monitor.cpp
   test_history_store.cpp
 )
 target_link_libraries(panopticontrol_tests PRIVATE panopticore panopticontrol_warnings GTest::gtest_main)

@@ -121,3 +121,41 @@ TEST_F(HistoryTest, AnOverCapFileIsRejectedAndExistingHistoryRemainsReadable) {
     ASSERT_TRUE(row);
     EXPECT_DOUBLE_EQ(row->sum, 72);
 }
+
+TEST_F(HistoryTest, ProcessHistoryKeepsAtMostTwentyLeadersEvenAfterReopening) {
+    {
+        pc::HistoryStore history(path());
+        history.append(cpu_minute(0, 50, 1));
+        pc::ProcessMinute first{0, {}};
+        for (unsigned pid = 1; pid <= 20; ++pid) {
+            first.leaders.push_back({{pid, 100}, "program", static_cast<double>(pid), {}});
+        }
+        history.append_processes(first);
+    }
+
+    pc::HistoryStore history(path());
+    pc::ProcessMinute second{0, {}};
+    for (unsigned pid = 21; pid <= 40; ++pid) {
+        second.leaders.push_back({{pid, 100}, "program", {}, pid * 1024ull});
+    }
+    history.append_processes(second);
+
+    const auto recent = history.recent_process_minutes();
+    ASSERT_EQ(recent.size(), 1u);
+    EXPECT_EQ(recent[0].start, 0);
+    EXPECT_EQ(recent[0].leaders.size(), 20u);
+    EXPECT_TRUE(history.read(pc::HistoryResolution::minute, 0, pc::Metric::cpu));
+}
+
+TEST_F(HistoryTest, ProcessDetailsExpireAfterSevenDays) {
+    pc::HistoryStore history(path());
+    history.append_processes({0, {{{12, 50}, "old", 90, 4096}}});
+    history.append_processes({7 * day, {{{12, 60}, "current", 2, 4096}}});
+    history.maintain(7 * day + 60);
+
+    const auto recent = history.recent_process_minutes();
+    ASSERT_EQ(recent.size(), 1u);
+    EXPECT_EQ(recent[0].start, 7 * day);
+    ASSERT_EQ(recent[0].leaders.size(), 1u);
+    EXPECT_EQ(recent[0].leaders[0].name, "current");
+}
