@@ -23,14 +23,18 @@
 #include "core/mft_scan.h"
 #include "ipc/file_index_api.h"
 #include "ipc/hub.h"
+#include "ipc/hardware_payload.h"
 #include "ipc/payloads.h"
 #include "platform/pipe_server_win.h"
 #include "platform/tray_win.h"
 #include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
+#include "platform/windows_hardware.h"
+#include "platform/sensor_helper_win.h"
 #include "platform/windows_volume.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <mutex>
 #include <windows.h>
@@ -287,6 +291,15 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     using namespace std::chrono_literals;
     WindowsSource source;
     ReadingLoop readings(source);
+    WindowsHardware hardware;
+    BatteryHistorySampler battery_history;
+    SensorHistorySampler sensor_history;
+    std::optional<std::int64_t> last_sensor_sample, last_nvme_sample;
+    std::mutex hardware_mutex;
+    HardwareSnapshot latest_hardware;
+    std::optional<nlohmann::json> latest_sensors;
+    platform::SensorHelper sensor_helper;
+    std::atomic<bool> refresh_requested{false};
     WindowsProcessSource process_source;
     ProcessMonitor processes(process_source);
     std::unique_ptr<HistoryStore> history;
@@ -306,14 +319,22 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     }
 
     const auto save = [&](const std::optional<MinuteBucket>& bucket,
-                          const std::optional<ProcessMinute>& process_minute) {
+                          const std::optional<ProcessMinute>& process_minute,
+                          const std::optional<MinuteBucket>& battery_minute,
+                          const std::optional<SensorMinute>& sensor_minute) {
         std::lock_guard lock(history_mutex);
-        if (!history || (!bucket && !process_minute)) {
+        if (!history || (!bucket && !process_minute && !battery_minute && !sensor_minute)) {
             return;
         }
         try {
             if (bucket) {
                 history->append(*bucket);
+            }
+            if (battery_minute) {
+                history->append(*battery_minute);
+            }
+            if (sensor_minute) {
+                history->append_sensors(*sensor_minute);
             }
             if (process_minute) {
                 history->append_processes(*process_minute);
@@ -362,22 +383,44 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         });
     file_list_memory.set([&index_api] { return index_api.held_bytes(); });
     ClearFileListMemory clear_file_list_memory;  // destroyed before index_api
-    std::vector<std::string> methods{"system_info", "process_history", "status", "refresh"};
+    std::vector<std::string> methods{"system_info", "process_history", "status", "refresh", "hardware",
+                                     "battery_history", "sensor_history"};
     methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
 
     ipc::Hub hub(
-        {"readings", "processes", "status", ipc::FileIndexApi::topic}, methods,
+        {"readings", "processes", "status", "hardware", ipc::FileIndexApi::topic}, methods,
         [&](const std::string& method, const nlohmann::json& params) -> nlohmann::json {
             if (index_api.handles(method)) {
                 return index_api.handle(method, params);
             }
             if (method == "refresh") {
                 // The window's refresh button: take readings now instead of at the next 5 s tick.
+                refresh_requested = true;
                 stop.wake();
                 return nlohmann::json::object();
             }
             if (method == "system_info") {
                 return system_info_json;
+            }
+            if (method == "hardware") {
+                std::lock_guard lock(hardware_mutex);
+                return ipc::hardware_to_json(latest_hardware, latest_sensors);
+            }
+            if (method == "battery_history") {
+                std::lock_guard lock(history_mutex);
+                if (!history) {
+                    throw ipc::RequestError{"unavailable", "history is unavailable"};
+                }
+                return ipc::battery_history_to_json(*history, params);
+            }
+            if (method == "sensor_history") {
+                const auto now = std::chrono::floor<std::chrono::seconds>(
+                    std::chrono::system_clock::now()).time_since_epoch().count();
+                std::lock_guard lock(history_mutex);
+                if (!history) {
+                    throw ipc::RequestError{"unavailable", "history is unavailable"};
+                }
+                return ipc::sensor_history_to_json(*history, params, now);
             }
             if (method == "process_history") {
                 std::lock_guard lock(history_mutex);
@@ -442,6 +485,8 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     };
 
     std::optional<std::future<void>> pending;
+    auto next_hardware = std::chrono::steady_clock::time_point{};
+    auto next_core_readings = std::chrono::steady_clock::time_point{};
     auto last_poll = std::chrono::steady_clock::now() - 1h;
     while (!stop.requested()) {
         // A refresh may wake the loop early, but readings are never taken more than once a second.
@@ -456,6 +501,52 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         if (!pending) {
             last_poll = std::chrono::steady_clock::now();
             pending = pool.try_submit([&] {
+                const auto now = std::chrono::steady_clock::now();
+                std::optional<MinuteBucket> battery_minute;
+                std::optional<HardwareSnapshot> battery_sample;
+                if (now >= next_hardware) {
+                    next_hardware = now + 5s;
+                    battery_sample = hardware.sample();
+                    battery_minute = battery_history.add(*battery_sample->sampled_at, battery_sample->battery);
+                }
+                const auto& sensors = sensor_helper.poll();
+
+                // Temperature history: each helper sample and each NVMe read is counted once.
+                std::vector<SensorSample> sensor_values;
+                if (sensors) {
+                    const auto at = sensors->at("sampled_at").get<std::int64_t>();
+                    if (at != last_sensor_sample) {
+                        last_sensor_sample = at;
+                        sensor_values = ipc::sensor_samples(*sensors);
+                    }
+                }
+                if (battery_sample && battery_sample->nvme_drives &&
+                    battery_sample->drives_sampled_at != last_nvme_sample) {
+                    last_nvme_sample = battery_sample->drives_sampled_at;
+                    const auto drives = ipc::nvme_samples(*battery_sample->nvme_drives);
+                    sensor_values.insert(sensor_values.end(), drives.begin(), drives.end());
+                }
+                std::optional<SensorMinute> sensor_minute;
+                if (!sensor_values.empty()) {
+                    const auto wall = std::chrono::floor<std::chrono::seconds>(
+                        std::chrono::system_clock::now()).time_since_epoch().count();
+                    sensor_minute = sensor_history.add(wall, sensor_values);
+                }
+                {
+                    std::lock_guard lock(hardware_mutex);
+                    if (battery_sample) latest_hardware = std::move(*battery_sample);
+                    latest_sensors = sensors;
+                    if (hub.has_subscribers("hardware")) {
+                        hub.publish("hardware", ipc::hardware_to_json(latest_hardware, latest_sensors));
+                    }
+                }
+
+                const bool refresh = refresh_requested.exchange(false);
+                if (now < next_core_readings && !refresh) {
+                    save({}, {}, battery_minute, sensor_minute);
+                    return;
+                }
+                next_core_readings = now + 5s;
                 const auto result = readings.poll();
                 if (checking && checking->result.wait_for(0s) == std::future_status::ready) {
                     processes.accept_signature(checking->id, checking->result.get());
@@ -494,10 +585,11 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                         }
                     }
                 }
-                save(result.completed, process_result.completed);
+
+                save(result.completed, process_result.completed, battery_minute, sensor_minute);
             });
         }
-        stop.wait_for(5s);
+        stop.wait_for(hub.has_subscribers("hardware") ? 1s : 5s);
     }
     file_list_memory.set({});     // before index_api goes away
     index_api.cancel_and_wait();  // a scan in progress stops at its next read
@@ -514,7 +606,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         tray->stop();
     }
     pipe.stop();
-    save(readings.flush(), processes.flush());
+    save(readings.flush(), processes.flush(), battery_history.flush(), sensor_history.flush());
 }
 
 #endif

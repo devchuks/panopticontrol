@@ -159,3 +159,75 @@ TEST_F(HistoryTest, ProcessDetailsExpireAfterSevenDays) {
     ASSERT_EQ(recent[0].leaders.size(), 1u);
     EXPECT_EQ(recent[0].leaders[0].name, "current");
 }
+
+namespace {
+
+pc::SensorMinute sensor_minute(std::int64_t at, std::initializer_list<std::pair<const char*, pc::SensorTotal>> rows) {
+    pc::SensorMinute minute{at, {}};
+    for (const auto& [series, total] : rows) {
+        minute.series[series] = total;
+    }
+    return minute;
+}
+
+}  // namespace
+
+TEST_F(HistoryTest, SensorHistoryKeepsLowsAndPeaksThroughMergesAndRollUps) {
+    pc::HistoryStore history(path());
+    history.append_sensors(sensor_minute(0, {{"/cpu/t0", {100, 2, 40, 60}}}));
+    history.append_sensors(sensor_minute(60, {{"/cpu/t0", {90, 2, 44, 46}}, {"/gpu/t0", {70, 1, 70, 70}}}));
+    // A restart in the same minute merges with the row already saved.
+    history.append_sensors(sensor_minute(60, {{"/cpu/t0", {50, 1, 50, 50}}}));
+
+    auto points = history.sensor_history(0, 120, 60);
+    ASSERT_EQ(points.size(), 3u);
+    EXPECT_EQ(points[1].series, "/cpu/t0");
+    EXPECT_EQ(points[1].start, 60);
+    EXPECT_EQ(points[1].total.count, 3);
+    EXPECT_DOUBLE_EQ(points[1].total.min, 44);
+    EXPECT_DOUBLE_EQ(points[1].total.max, 50);
+    EXPECT_EQ(points[2].series, "/gpu/t0");
+
+    points = history.sensor_history(0, 120, 120);  // both minutes in one bucket
+    ASSERT_EQ(points.size(), 2u);
+    EXPECT_EQ(points[0].total.count, 5);
+    EXPECT_DOUBLE_EQ(points[0].total.sum / 5, 48);
+    EXPECT_DOUBLE_EQ(points[0].total.min, 40);
+    EXPECT_DOUBLE_EQ(points[0].total.max, 60);
+
+    history.maintain(8 * day);  // minutes become one hourly row
+    points = history.sensor_history(1800, 3600, 60);  // the hour overlaps this range
+    ASSERT_EQ(points.size(), 2u);
+    EXPECT_EQ(points[0].start, 0);
+    EXPECT_EQ(points[0].total.count, 5);
+    EXPECT_DOUBLE_EQ(points[0].total.min, 40);
+    EXPECT_DOUBLE_EQ(points[0].total.max, 60);
+    EXPECT_TRUE(history.sensor_history(3600, 7200, 60).empty());
+
+    history.maintain(91 * day);
+    points = history.sensor_history(0, day, day);
+    ASSERT_EQ(points.size(), 2u);
+    EXPECT_DOUBLE_EQ(points[0].total.max, 60);
+}
+
+TEST_F(HistoryTest, SensorAndMetricHistoryShareTheCapWithoutEmptyingEachOther) {
+    const pc::HistoryLimits limits{48 * 1024, 64 * 1024};
+    pc::HistoryStore history(path(), limits);
+
+    constexpr int samples = 900;
+    for (int i = 0; i < samples; ++i) {
+        history.append(cpu_minute(i * 60, 50, 1));
+        history.append_sensors(sensor_minute(i * 60, {{"/amdcpu/0/temperature/2", {50, 1, 50, 50}},
+                                                     {"/gpu-nvidia/0/temperature/0", {40, 1, 40, 40}}}));
+        if (i % 30 == 0) {
+            history.maintain(i * 60);
+        }
+        ASSERT_LE(pc::history_file_bytes(path()), limits.total_bytes());
+    }
+
+    const std::int64_t last = (samples - 1) * 60;
+    EXPECT_TRUE(history.read(pc::HistoryResolution::minute, last, pc::Metric::cpu));
+    EXPECT_EQ(history.sensor_history(last, last + 60, 60).size(), 2u);
+    EXPECT_TRUE(history.sensor_history(0, 60, 60).empty());  // the oldest went first
+    EXPECT_FALSE(history.read(pc::HistoryResolution::minute, 0, pc::Metric::cpu));
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/hardware.h"
 #include "core/reading_loop.h"
 #include "core/process_monitor.h"
 
@@ -20,6 +21,17 @@ struct HistoryLimits {
 
 std::uintmax_t history_file_bytes(const std::filesystem::path& database);
 
+struct MetricHistoryPoint {
+    std::int64_t start;
+    MetricTotal total;
+};
+
+struct SensorHistoryPoint {
+    std::string series;
+    std::int64_t start;  // bucket start, a multiple of the bucket width
+    SensorTotal total;
+};
+
 class HistoryStore {
 public:
     explicit HistoryStore(const std::filesystem::path& database, HistoryLimits limits = {});
@@ -31,6 +43,15 @@ public:
     void maintain(std::int64_t now);
     std::optional<MetricTotal> read(HistoryResolution resolution, std::int64_t start, Metric metric);
     std::vector<ProcessMinute> recent_process_minutes();
+    std::vector<MetricHistoryPoint> recent_metric(HistoryResolution resolution, Metric metric,
+                                                  unsigned limit);
+
+    // Temperatures and throttling: minute rows roll up with the other history (hourly after
+    // 7 days, daily after 90). A read merges stored rows into buckets of `bucket_seconds`
+    // that overlap [from, to), keeping the lowest, highest and average of each series.
+    void append_sensors(const SensorMinute& minute);
+    std::vector<SensorHistoryPoint> sensor_history(std::int64_t from, std::int64_t to,
+                                                   std::int64_t bucket_seconds);
 
 private:
     struct Impl;
