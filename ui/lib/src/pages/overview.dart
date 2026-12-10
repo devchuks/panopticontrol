@@ -90,16 +90,11 @@ class OverviewPage extends StatelessWidget {
               if (battery == null)
                 NotYet(suffix: r == null ? null : 'not reported by this PC')
               else
-                Text.rich(TextSpan(children: [
-                  TextSpan(
-                      text: formatPercent(battery),
-                      style: bigStyle(context, color: battery < 15 ? p.warningText : null)),
-                  TextSpan(text: '  charging state and watts in batch 6', style: smallStyle(context)),
-                ])),
+                Text(formatPercent(battery), style: bigStyle(context, color: battery < 15 ? p.warningText : null)),
               const SizedBox(height: 6),
               UsageBar(fraction: (battery ?? 0) / 100, color: (battery ?? 100) < 15 ? p.warning : p.success),
               const SizedBox(height: 6),
-              const ComesIn(6, what: 'Battery health and wear'),
+              Text('Health, wear and charge history: Hardware page', style: smallStyle(context, color: p.textMuted)),
             ]),
           ),
         ]),

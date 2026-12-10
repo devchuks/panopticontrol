@@ -3,6 +3,7 @@
 #include "core/sqlite_file_limit.h"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -116,6 +117,25 @@ void prune(sqlite3* db) {
     if (sqlite3_changes(db) != 0) {
         return;
     }
+    // Then the older of the two time-series tables, so neither is emptied to keep the other.
+    const auto oldest = [db](const char* sql) -> std::optional<std::int64_t> {
+        Statement query(db, sql);
+        if (!query.row() || query.is_null(0)) {
+            return std::nullopt;
+        }
+        return query.get_integer(0);
+    };
+    const auto metrics = oldest("SELECT MIN(start) FROM history");
+    const auto sensors = oldest("SELECT MIN(start) FROM sensor_history");
+    if (sensors && (!metrics || *sensors <= *metrics)) {
+        exec(db, R"sql(
+            DELETE FROM sensor_history WHERE (start, resolution, series) IN (
+                SELECT start, resolution, series FROM sensor_history
+                ORDER BY start, resolution, series LIMIT 128
+            )
+        )sql");
+        return;
+    }
     exec(db, R"sql(
         DELETE FROM history WHERE (resolution, start, metric) IN (
             SELECT resolution, start, metric FROM history
@@ -124,15 +144,46 @@ void prune(sqlite3* db) {
     )sql");
 }
 
-void roll_up(sqlite3* db, HistoryResolution child, HistoryResolution parent, std::int64_t before) {
+struct RollUpSql {
+    const char* first;   // ?1 resolution, ?2 cutoff
+    const char* merge;   // ?1 parent width, ?2 start, ?3 child resolution, ?4 end
+    const char* remove;  // ?1 child resolution, ?2 start, ?3 end
+};
+
+constexpr RollUpSql metric_roll_up{
+    "SELECT start FROM history WHERE resolution=?1 AND start<?2 ORDER BY start LIMIT 1",
+    R"sql(
+        INSERT INTO history(resolution, start, metric, sum, count)
+            SELECT ?1, ?2, metric, SUM(sum), SUM(count) FROM history
+            WHERE resolution=?3 AND start>=?2 AND start<?4 GROUP BY metric
+        ON CONFLICT(resolution, start, metric)
+            DO UPDATE SET sum=history.sum+excluded.sum, count=history.count+excluded.count
+    )sql",
+    "DELETE FROM history WHERE resolution=?1 AND start>=?2 AND start<?3",
+};
+
+constexpr RollUpSql sensor_roll_up{
+    "SELECT start FROM sensor_history WHERE resolution=?1 AND start<?2 ORDER BY start LIMIT 1",
+    R"sql(
+        INSERT INTO sensor_history(start, resolution, series, sum, count, min, max)
+            SELECT ?2, ?1, series, SUM(sum), SUM(count), MIN(min), MAX(max) FROM sensor_history
+            WHERE resolution=?3 AND start>=?2 AND start<?4 GROUP BY series
+        ON CONFLICT(start, resolution, series) DO UPDATE SET
+            sum=sensor_history.sum+excluded.sum, count=sensor_history.count+excluded.count,
+            min=min(sensor_history.min, excluded.min), max=max(sensor_history.max, excluded.max)
+    )sql",
+    "DELETE FROM sensor_history WHERE resolution=?1 AND start>=?2 AND start<?3",
+};
+
+void roll_up(sqlite3* db, HistoryResolution child, HistoryResolution parent, std::int64_t before,
+             const RollUpSql& sql = metric_roll_up) {
     const int source = static_cast<int>(child);
     const int width = static_cast<int>(parent);
     const std::int64_t cutoff = align_down(before, width);
     for (int batch = 0; batch < 8; ++batch) {
         std::int64_t start;
         {
-            Statement first(db, "SELECT start FROM history WHERE resolution=?1 AND start<?2 "
-                                "ORDER BY start LIMIT 1");
+            Statement first(db, sql.first);
             first.integer(1, source);
             first.integer(2, cutoff);
             if (!first.row()) {
@@ -141,20 +192,14 @@ void roll_up(sqlite3* db, HistoryResolution child, HistoryResolution parent, std
             start = align_down(first.get_integer(0), width);
         }
         Transaction transaction(db);
-        Statement merge(db, R"sql(
-            INSERT INTO history(resolution, start, metric, sum, count)
-                SELECT ?1, ?2, metric, SUM(sum), SUM(count) FROM history
-                WHERE resolution=?3 AND start>=?2 AND start<?4 GROUP BY metric
-            ON CONFLICT(resolution, start, metric)
-                DO UPDATE SET sum=history.sum+excluded.sum, count=history.count+excluded.count
-        )sql");
+        Statement merge(db, sql.merge);
         merge.integer(1, width);
         merge.integer(2, start);
         merge.integer(3, source);
         merge.integer(4, start + width);
         merge.row();
 
-        Statement remove(db, "DELETE FROM history WHERE resolution=?1 AND start>=?2 AND start<?3");
+        Statement remove(db, sql.remove);
         remove.integer(1, source);
         remove.integer(2, start);
         remove.integer(3, start + width);
@@ -214,6 +259,16 @@ struct HistoryStore::Impl {
                 ram INTEGER,
                 PRIMARY KEY(start, pid, started)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS sensor_history(
+                start INTEGER NOT NULL,
+                resolution INTEGER NOT NULL,
+                series TEXT NOT NULL,
+                sum REAL NOT NULL,
+                count INTEGER NOT NULL,
+                min REAL NOT NULL,
+                max REAL NOT NULL,
+                PRIMARY KEY(start, resolution, series)
+            ) WITHOUT ROWID;
         )sql");
     }
 
@@ -235,6 +290,31 @@ struct HistoryStore::Impl {
             statement.integer(4, value.count);
             statement.row();
             statement.reset();
+        }
+        transaction.commit();
+    }
+
+    void append_sensors(const SensorMinute& minute) {
+        Transaction transaction(db.get());
+        Statement write(db.get(), R"sql(
+            INSERT INTO sensor_history(start, resolution, series, sum, count, min, max)
+                VALUES(?1, 60, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(start, resolution, series) DO UPDATE SET
+                sum=sensor_history.sum+excluded.sum, count=sensor_history.count+excluded.count,
+                min=min(sensor_history.min, excluded.min), max=max(sensor_history.max, excluded.max)
+        )sql");
+        for (const auto& [series, total] : minute.series) {
+            if (total.count == 0) {
+                continue;
+            }
+            write.integer(1, minute.start);
+            write.text(2, series);
+            write.real(3, total.sum);
+            write.integer(4, total.count);
+            write.real(5, total.min);
+            write.real(6, total.max);
+            write.row();
+            write.reset();
         }
         transaction.commit();
     }
@@ -322,6 +402,10 @@ void HistoryStore::maintain(std::int64_t now) {
     constexpr std::int64_t day = static_cast<int>(HistoryResolution::day);
     roll_up(impl_->db.get(), HistoryResolution::minute, HistoryResolution::hour, now - 7 * day);
     roll_up(impl_->db.get(), HistoryResolution::hour, HistoryResolution::day, now - 90 * day);
+    roll_up(impl_->db.get(), HistoryResolution::minute, HistoryResolution::hour, now - 7 * day,
+            sensor_roll_up);
+    roll_up(impl_->db.get(), HistoryResolution::hour, HistoryResolution::day, now - 90 * day,
+            sensor_roll_up);
     Statement expire(impl_->db.get(), R"sql(
         DELETE FROM process_history WHERE (start,pid,started) IN (
             SELECT start,pid,started FROM process_history WHERE start<?1
@@ -386,6 +470,59 @@ std::optional<MetricTotal> HistoryStore::read(HistoryResolution resolution, std:
         return std::nullopt;
     }
     return MetricTotal{statement.get_real(0), statement.get_integer(1)};
+}
+
+std::vector<MetricHistoryPoint> HistoryStore::recent_metric(HistoryResolution resolution, Metric metric,
+                                                          unsigned limit) {
+    Statement query(impl_->db.get(), "SELECT start, sum, count FROM history "
+                                    "WHERE resolution=?1 AND metric=?2 ORDER BY start DESC LIMIT ?3");
+    query.integer(1, static_cast<int>(resolution));
+    query.integer(2, static_cast<sqlite3_int64>(metric));
+    query.integer(3, limit);
+    std::vector<MetricHistoryPoint> points;
+    while (query.row()) {
+        points.push_back({query.get_integer(0), {query.get_real(1), query.get_integer(2)}});
+    }
+    return points;
+}
+
+void HistoryStore::append_sensors(const SensorMinute& minute) {
+    if (minute.series.empty()) {
+        return;
+    }
+    impl_->prune_if_needed();
+    try {
+        impl_->append_sensors(minute);
+    } catch (const HistoryError& e) {
+        if (e.code() != SQLITE_FULL) {
+            throw;
+        }
+        prune(impl_->db.get());
+        impl_->append_sensors(minute);
+    }
+}
+
+std::vector<SensorHistoryPoint> HistoryStore::sensor_history(std::int64_t from, std::int64_t to,
+                                                             std::int64_t bucket_seconds) {
+    if (bucket_seconds <= 0) {
+        throw std::invalid_argument("bucket_seconds must be positive");
+    }
+    // Rows are at most a day wide, so only rows starting after from - 1 day can overlap.
+    Statement query(impl_->db.get(), R"sql(
+        SELECT series, (start / ?3) * ?3 AS bucket, SUM(sum), SUM(count), MIN(min), MAX(max)
+        FROM sensor_history
+        WHERE start > ?1 - 86400 AND start < ?2 AND start + resolution > ?1
+        GROUP BY series, bucket ORDER BY series, bucket
+    )sql");
+    query.integer(1, from);
+    query.integer(2, to);
+    query.integer(3, bucket_seconds);
+    std::vector<SensorHistoryPoint> points;
+    while (query.row()) {
+        points.push_back({query.get_text(0), query.get_integer(1),
+                          {query.get_real(2), query.get_integer(3), query.get_real(4), query.get_real(5)}});
+    }
+    return points;
 }
 
 std::uintmax_t history_file_bytes(const std::filesystem::path& database) {
