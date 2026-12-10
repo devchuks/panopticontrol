@@ -18,10 +18,17 @@
 #ifdef _WIN32
 #include "core/history_store.h"
 #include "core/thread_pool.h"
+#include "ipc/hub.h"
+#include "ipc/payloads.h"
+#include "platform/pipe_server_win.h"
+#include "platform/tray_win.h"
 #include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <mutex>
+#include <windows.h>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -142,8 +149,35 @@ void print_process_history(const std::vector<pc::ProcessMinute>& recent) {
     }
 }
 
+// Where the window's program is: next to the service once installed (batch 10), or in the
+// Flutter build folder while developing (build/<preset>/ -> ../../ui/build/...).
+std::wstring find_window_exe() {
+    namespace fs = std::filesystem;
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n == MAX_PATH) {
+        return {};
+    }
+    const fs::path dir = fs::path(buf).parent_path();
+    for (const fs::path& candidate :
+         {dir / "window" / "panopticontrol_window.exe",
+          dir / ".." / ".." / "ui" / "build" / "windows" / "x64" / "runner" / "Release" / "panopticontrol_window.exe"}) {
+        std::error_code ec;
+        if (fs::is_regular_file(candidate, ec)) {
+            return fs::weakly_canonical(candidate, ec).wstring();
+        }
+    }
+    return {};
+}
+
+struct Options {
+    bool show_processes = false;
+    bool tray = true;
+};
+
 void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log,
-                      bool show_processes) {
+                      const Options& options) {
+    const bool show_processes = options.show_processes;
     using namespace pc;
     using namespace std::chrono_literals;
     WindowsSource source;
@@ -151,6 +185,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     WindowsProcessSource process_source;
     ProcessMonitor processes(process_source);
     std::unique_ptr<HistoryStore> history;
+    std::mutex history_mutex;  // the pipe thread reads history while the worker writes it
     const auto history_unavailable = [&](const std::runtime_error& error) {
         log.warn(std::string("history unavailable: ") + error.what());
         std::fprintf(stderr, "History unavailable: %s\n", error.what());
@@ -167,6 +202,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
 
     const auto save = [&](const std::optional<MinuteBucket>& bucket,
                           const std::optional<ProcessMinute>& process_minute) {
+        std::lock_guard lock(history_mutex);
         if (!history || (!bucket && !process_minute)) {
             return;
         }
@@ -191,7 +227,81 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         std::future<ProcessSignature> result;
     };
     std::optional<SignatureCheck> checking;
-    print_system_info(source.system_info());
+    const SystemInfo system_info = source.system_info();
+    print_system_info(system_info);
+    const nlohmann::json system_info_json = ipc::to_json(system_info);
+
+    // --- The window's connection (batch 5) -------------------------------------------------
+    const auto started = std::chrono::steady_clock::now();
+    std::mutex status_mutex;
+    ipc::ServiceStatus status;  // refreshed by the worker every 5 s
+    platform::ProcessSample last_sample = platform::sample_own_process();
+    auto last_sample_at = started;
+
+    ipc::Hub hub(
+        {"readings", "processes", "status"}, {"system_info", "process_history", "status"},
+        [&](const std::string& method, const nlohmann::json&) -> nlohmann::json {
+            if (method == "system_info") {
+                return system_info_json;
+            }
+            if (method == "process_history") {
+                std::lock_guard lock(history_mutex);
+                if (!history) {
+                    throw ipc::RequestError{"unavailable", "history is unavailable"};
+                }
+                return ipc::process_history_to_json(history->recent_process_minutes());
+            }
+            std::lock_guard lock(status_mutex);
+            return ipc::to_json(status);
+        });
+    platform::PipeServer pipe(hub, {}, [&log](const std::string& line) { log.warn(line); });
+    if (std::string error; !pipe.start(error)) {
+        // The collector still works without the pipe; the window just can't connect.
+        log.error("pipe not started: " + error);
+        std::fprintf(stderr, "Window connection unavailable: %s\n", error.c_str());
+    } else {
+        log.info("pipe ready");
+    }
+
+    std::optional<platform::TrayIcon> tray;
+    if (options.tray) {
+        tray.emplace(
+            platform::TrayIcon::Actions{
+                [&log] {
+                    if (platform::process_is_elevated()) {
+                        // A window started from here would run as administrator too; it mustn't.
+                        log.warn("tray: not opening the window from an elevated service; start it yourself");
+                        return;
+                    }
+                    const auto exe = find_window_exe();
+                    if (exe.empty() || !platform::launch_program(exe)) {
+                        log.warn("tray: the window program was not found or did not start");
+                    }
+                },
+                [&stop] { stop.request(exit_code::ok); }},
+            [&log](const std::string& line) { log.warn(line); });
+        tray->start();
+    }
+
+    const auto refresh_status = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto sample = platform::sample_own_process();
+        const double wall_100ns =
+            std::chrono::duration<double>(now - last_sample_at).count() * 1e7 * platform::logical_cpu_count();
+        std::lock_guard lock(status_mutex);
+        status.private_bytes = sample.private_bytes;
+        status.handles = sample.handles;
+        status.threads = sample.threads;
+        status.cpu_percent = wall_100ns > 0
+            ? 100.0 * static_cast<double>(sample.cpu_time_100ns - last_sample.cpu_time_100ns) / wall_100ns
+            : 0.0;
+        status.uptime_seconds = std::chrono::duration_cast<std::chrono::seconds>(now - started).count();
+        status.clients = static_cast<std::uint32_t>(hub.client_count());
+        last_sample = sample;
+        last_sample_at = now;
+        return ipc::to_json(status);
+    };
+
     ThreadPool pool(4, 8);
     std::optional<std::future<void>> pending;
     while (!stop.requested()) {
@@ -208,8 +318,25 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 }
                 const auto process_result = processes.poll();
                 print_reading(result.current);
+                // Publish only what someone on the pipe asked for; with the window closed this
+                // builds no JSON at all.
+                if (hub.has_subscribers("readings")) {
+                    hub.publish("readings", ipc::to_json(result.current));
+                }
+                const bool processes_wanted = hub.has_subscribers("processes");
+                if (processes_wanted) {
+                    hub.publish("processes", ipc::processes_to_json(process_result));
+                }
+                {
+                    auto status_json = refresh_status();
+                    if (hub.has_subscribers("status")) {
+                        hub.publish("status", status_json);
+                    }
+                }
                 if (show_processes) {
                     print_processes(process_result);
+                }
+                if (show_processes || processes_wanted) {
                     if (!checking) {
                         if (const auto id = processes.next_signature()) {
                             auto task = std::make_shared<std::packaged_task<ProcessSignature()>>(
@@ -230,6 +357,11 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     if (pending) {
         pending->get();
     }
+    // The worker has stopped publishing; now close the window connection and the tray.
+    if (tray) {
+        tray->stop();
+    }
+    pipe.stop();
     save(readings.flush(), processes.flush());
 }
 
@@ -287,8 +419,16 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
                     data.root().string().c_str());
 
 #ifdef _WIN32
-        const bool show_processes = argc > 1 && std::string_view(argv[1]) == "--processes";
-        collect_readings(data, stop, log, show_processes);
+        Options options;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--processes") {
+                options.show_processes = true;
+            } else if (arg == "--no-tray") {
+                options.tray = false;
+            }
+        }
+        collect_readings(data, stop, log, options);
 #endif
         code = stop.wait();
         self_check.stop();

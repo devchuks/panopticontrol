@@ -10,6 +10,7 @@ option(PANOPTICONTROL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF
 option(PANOPTICONTROL_BUILD_TESTS "Build the tests" ON)
 
 include(cmake/SQLite.cmake)
+include(cmake/Json.cmake)
 
 # Warning flags, shared by every target we own (not by third-party code).
 add_library(panopticontrol_warnings INTERFACE)
@@ -36,11 +37,16 @@ add_library(panopticore STATIC
   src/core/process_monitor.cpp
   src/core/history_store.cpp
   src/core/sqlite_file_limit.cpp
+  src/ipc/protocol.cpp
+  src/ipc/hub.cpp
+  src/ipc/payloads.cpp
 )
 if(WIN32)
   target_sources(panopticore PRIVATE
-    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp)
-  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi user32 winmm wintrust)
+    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp
+    src/platform/pipe_security_win.cpp src/platform/pipe_server_win.cpp src/platform/pipe_client_win.cpp
+    src/platform/tray_win.cpp)
+  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi shell32 user32 winmm wintrust)
   # Windows 10+ APIs, no min/max macros, no rarely used headers.
   target_compile_definitions(panopticore PUBLIC
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
@@ -49,11 +55,17 @@ else()
 endif()
 target_include_directories(panopticore PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(panopticore PUBLIC Threads::Threads
+target_link_libraries(panopticore PUBLIC Threads::Threads nlohmann_json::nlohmann_json
   PRIVATE panopticontrol_warnings panopticontrol_sqlite)
 
 add_executable(panopticontrol-service src/service/main.cpp)
 target_link_libraries(panopticontrol-service PRIVATE panopticore panopticontrol_warnings)
+
+# Small command-line client for the pipe: for checking the service by hand and in scripts.
+if(WIN32)
+  add_executable(panopticontrol-pipe-client tools/pipe_client.cpp)
+  target_link_libraries(panopticontrol-pipe-client PRIVATE panopticore panopticontrol_warnings)
+endif()
 
 if(PANOPTICONTROL_BUILD_TESTS)
   enable_testing()

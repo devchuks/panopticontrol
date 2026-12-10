@@ -1,8 +1,5 @@
-# Local-only project notes and AI rules (never committed; they describe the developer's own PC)
+# Local-only project notes (never committed)
 /docs/
-/AGENTS.md
-/CLAUDE.md
-/.claude/
 
 # Build output
 /build/

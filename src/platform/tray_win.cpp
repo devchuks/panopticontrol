@@ -1,0 +1,171 @@
+#include "platform/tray_win.h"
+
+#include "platform/unique_handle.h"
+
+#include <future>
+
+#include <shellapi.h>
+
+namespace pc::platform {
+
+namespace {
+
+constexpr UINT tray_message = WM_APP + 1;
+constexpr UINT stop_message = WM_APP + 2;
+constexpr UINT icon_id = 1;
+constexpr UINT_PTR menu_open = 1;
+constexpr UINT_PTR menu_stop = 2;
+constexpr wchar_t class_name[] = L"Panopticontrol.Tray";
+
+struct State {
+    TrayIcon::Actions* actions;
+    UINT taskbar_created;  // Explorer broadcasts this after it restarts; re-add the icon then
+};
+
+bool add_icon(HWND hwnd) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = icon_id;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = tray_message;
+    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"Panopticontrol is running");
+    return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+void remove_icon(HWND hwnd) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = icon_id;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+void show_menu(HWND hwnd, State& state) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, menu_open, L"Open window");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, menu_stop, L"Stop Panopticontrol");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);  // so the menu closes when the user clicks elsewhere
+    const auto chosen = static_cast<UINT_PTR>(
+        TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr));
+    DestroyMenu(menu);
+    if (chosen == menu_open && state.actions->open_window) {
+        state.actions->open_window();
+    } else if (chosen == menu_stop && state.actions->stop_service) {
+        state.actions->stop_service();
+    }
+}
+
+LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+    } else if (state && msg == state->taskbar_created) {
+        add_icon(hwnd);
+        return 0;
+    } else if (msg == tray_message && state) {
+        const UINT event = LOWORD(lp);
+        if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
+            show_menu(hwnd, *state);
+        } else if (event == WM_LBUTTONDBLCLK && state->actions->open_window) {
+            state->actions->open_window();
+        }
+        return 0;
+    } else if (msg == stop_message) {
+        DestroyWindow(hwnd);
+        return 0;
+    } else if (msg == WM_DESTROY) {
+        remove_icon(hwnd);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+TrayIcon::TrayIcon(Actions actions, Logger log) : actions_(std::move(actions)), log_(std::move(log)) {}
+
+TrayIcon::~TrayIcon() { stop(); }
+
+void TrayIcon::start() {
+    std::promise<void> ready;
+    auto created = ready.get_future();
+    thread_ = std::jthread([this, &ready] {
+        // Everything the thread needs is set up before `ready` is signalled.
+        State state{&actions_, RegisterWindowMessageW(L"TaskbarCreated")};
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = window_proc;
+        wc.hInstance = instance;
+        wc.lpszClassName = class_name;
+        RegisterClassExW(&wc);  // fails harmlessly if already registered
+        // A hidden top-level window (never shown): unlike a message-only window it receives the
+        // TaskbarCreated broadcast.
+        HWND hwnd = CreateWindowExW(0, class_name, L"Panopticontrol", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
+                                    nullptr, instance, &state);
+        window_.store(hwnd);
+        if (hwnd && !add_icon(hwnd)) {
+            log_("tray: could not add the icon (is the taskbar running?)");
+        } else if (!hwnd) {
+            log_("tray: could not create its window");
+        }
+        ready.set_value();
+        if (!hwnd) {
+            return;
+        }
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    created.wait();
+}
+
+void TrayIcon::stop() {
+    if (!thread_.joinable()) {
+        return;
+    }
+    if (auto* hwnd = static_cast<HWND>(window_.load())) {
+        PostMessageW(hwnd, stop_message, 0, 0);
+    }
+    thread_.join();
+    window_.store(nullptr);
+}
+
+bool process_is_elevated() {
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+        return false;
+    }
+    UniqueHandle token(raw);
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    return GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &size) &&
+           elevation.TokenIsElevated != 0;
+}
+
+bool launch_program(const std::wstring& exe) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring command = L"\"" + exe + L"\"";
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+}  // namespace pc::platform

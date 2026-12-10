@@ -31,7 +31,14 @@ add_executable(panopticontrol_tests
   test_reading_loop.cpp
   test_process_monitor.cpp
   test_history_store.cpp
+  test_protocol.cpp
+  test_hub.cpp
+  test_payloads.cpp
 )
+if(WIN32)
+  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp)
+  target_link_libraries(panopticontrol_tests PRIVATE advapi32)
+endif()
 target_link_libraries(panopticontrol_tests PRIVATE panopticore panopticontrol_warnings GTest::gtest_main)
 target_compile_definitions(panopticontrol_tests PRIVATE
   # Tests write only inside the build folder, never to the real data folder.
