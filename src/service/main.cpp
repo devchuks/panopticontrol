@@ -14,6 +14,8 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <functional>
+#include <mutex>
 
 #ifdef _WIN32
 #include "core/history_store.h"
@@ -50,6 +52,31 @@ constexpr pc::platform::JobLimits job_limits{
 };
 
 constexpr auto self_check_interval = std::chrono::seconds(60);
+
+// Memory the C: file list holds right now, for the self-check: its own allowance
+// (Limits::max_file_index_bytes) is judged apart from the rest of the service. Whoever owns the
+// list sets the source and clears it before the list goes away.
+class FileListMemory {
+public:
+    void set(std::function<std::uint64_t()> source) {
+        std::lock_guard lock(mutex_);
+        source_ = std::move(source);
+    }
+    std::uint64_t operator()() const {
+        std::lock_guard lock(mutex_);
+        return source_ ? source_() : 0;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::function<std::uint64_t()> source_;
+};
+FileListMemory file_list_memory;
+
+// Clears file_list_memory when the owner's scope ends, however it ends.
+struct ClearFileListMemory {
+    ~ClearFileListMemory() { file_list_memory.set({}); }
+};
 
 #ifdef _WIN32
 
@@ -178,31 +205,6 @@ struct Options {
     bool show_processes = false;
     bool tray = true;
     bool index_once = false;  // --index: build the C: file list once, print timings, exit
-};
-
-// Memory the C: file list holds right now, for the self-check: its own allowance
-// (Limits::max_file_index_bytes) is judged apart from the rest of the service. Whoever owns the
-// list sets the source and clears it before the list goes away.
-class FileListMemory {
-public:
-    void set(std::function<std::uint64_t()> source) {
-        std::lock_guard lock(mutex_);
-        source_ = std::move(source);
-    }
-    std::uint64_t operator()() const {
-        std::lock_guard lock(mutex_);
-        return source_ ? source_() : 0;
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::function<std::uint64_t()> source_;
-};
-FileListMemory file_list_memory;
-
-// Clears file_list_memory when the owner's scope ends, however it ends.
-struct ClearFileListMemory {
-    ~ClearFileListMemory() { file_list_memory.set({}); }
 };
 
 // How much memory the file list may take: its own allowance (Limits::max_file_index_bytes),
