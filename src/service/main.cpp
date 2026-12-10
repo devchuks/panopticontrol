@@ -11,11 +11,14 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <fstream>
 #include <new>
 #include <string>
 #include <string_view>
 #include <functional>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include "core/history_store.h"
@@ -35,6 +38,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <mutex>
+#include <thread>
+#include <vector>
 #include <windows.h>
 #include <ctime>
 #include <iomanip>
@@ -207,6 +212,7 @@ struct Options {
     bool show_processes = false;
     bool tray = true;
     bool index_once = false;  // --index: build the C: file list once, print timings, exit
+    std::string live_check;   // --live-check <folder>: build, then follow changes made in <folder>, exit
 };
 
 // How much memory the file list may take: its own allowance (Limits::max_file_index_bytes),
@@ -280,6 +286,106 @@ void index_once(pc::RotatingLog& log) {
         std::printf("  %8.2f GB  %s\n", ix.info(id).allocated / 1073741824.0, ix.path(id).c_str());
     }
     log.info("index: " + std::to_string(ix.file_count()) + " files, " + std::to_string(ix.memory_bytes() / 1048576) + " MB");
+}
+
+// Batch 4 check (admin, console): build the C: list, then make, grow, rename and delete one test
+// file inside `folder` and time how long each change takes to show up through the change journal.
+// Writes only the test file (deleted at the end) and a scratch history in the app's temp folder.
+void live_check(const pc::DataDir& data, const std::string& folder, pc::RotatingLog& log) {
+    using namespace pc;
+    using Clock = std::chrono::steady_clock;
+    using json = nlohmann::json;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::absolute(fs::path(folder));
+    fs::create_directories(dir);
+    std::error_code ec;
+    fs::remove(data.root() / "temp" / "live-check-space.sqlite3", ec);
+    SpaceHistory history(data.root() / "temp" / "live-check-space.sqlite3");
+    ThreadPool pool(2, 4);
+    ClearFileListMemory clear_on_exit;
+    ipc::FileIndexApi::Options o;
+    o.memory_headroom = index_headroom;
+    o.elevated = true;
+    o.journal = [] { return std::make_unique<platform::WindowsChangeJournal>('C'); };
+    o.history = &history;
+    {
+        const auto own = data.root().u8string();
+        o.excluded_path.assign(own.begin(), own.end());
+    }
+    ipc::FileIndexApi api(pool, [] { return std::make_unique<platform::WindowsVolume>('C'); }, o, [](const json&) {});
+    file_list_memory.set([&api] { return api.held_bytes(); });
+    std::printf("Building the C: file list (read-only)...\n");
+    api.handle("index_start", nullptr);
+    for (int i = 0; i < 1200 && api.status()["state"] == "scanning"; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto st = api.status();
+    if (st["state"] != "ready") {
+        std::printf("Not ready: %s\n", st.dump().c_str());
+        return;
+    }
+    std::printf("Ready: %s files, %.1f s. Live: %s\n", st["files"].dump().c_str(), st["seconds"].get<double>(),
+                st["live"].dump().c_str());
+
+    const auto u8 = [](const fs::path& p) { const auto s = p.u8string(); return std::string(s.begin(), s.end()); };
+    auto wait_for = [&](const char* what, auto&& seen) {
+        const auto t0 = Clock::now();
+        for (int i = 0; i < 300; ++i) {
+            try {
+                if (seen()) {
+                    std::printf("  %-28s seen after %6.0f ms\n", what,
+                                std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                    return true;
+                }
+            } catch (const std::exception&) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        std::printf("  %-28s NOT seen within 15 s\n", what);
+        return false;
+    };
+    auto find = [&](const std::string& name) {
+        return api.handle("search", {{"text", name}, {"inside", u8(dir)}, {"kind", "files"}});
+    };
+    auto write_mb = [](const fs::path& p, int mb, bool append) {
+        std::ofstream f(p, std::ios::binary | (append ? std::ios::app : std::ios::trunc));
+        const std::vector<char> block(1 << 20, 'x');
+        for (int i = 0; i < mb; ++i) f.write(block.data(), static_cast<std::streamsize>(block.size()));
+    };
+    const auto a = dir / "panopticontrol-live-check.bin";
+    const auto b = dir / "panopticontrol-live-check-renamed.bin";
+    fs::remove(a, ec);
+    fs::remove(b, ec);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    std::printf("Changes in %s:\n", u8(dir).c_str());
+    write_mb(a, 64, false);
+    wait_for("new 64 MB file", [&] { return find("live-check.bin")["total"] == 1; });
+    write_mb(a, 64, true);
+    wait_for("grown to 128 MB", [&] {
+        const auto r = find("live-check.bin");
+        return r["total"] == 1 && r["items"][0]["size"].get<std::uint64_t>() == (128ull << 20);
+    });
+    fs::rename(a, b);
+    wait_for("renamed", [&] { return find("live-check-renamed")["total"] == 1 && find("live-check.bin")["total"] == 0; });
+    fs::remove(b);
+    wait_for("deleted", [&] { return find("live-check")["total"] == 0; });
+    std::printf("Recorded big changes:\n");
+    for (const auto& e : api.handle("space_new_files", json::object())["items"]) {
+        std::printf("  %-8s %8.1f MB  %s\n", e["kind"].get<std::string>().c_str(), e["delta"].get<double>() / 1048576.0,
+                    e["path"].get<std::string>().c_str());
+    }
+
+    std::printf("Idle for 30 s with live updates on...\n");
+    const auto s0 = platform::sample_own_process();
+    const auto t0 = Clock::now();
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    const auto s1 = platform::sample_own_process();
+    const double wall = std::chrono::duration<double>(Clock::now() - t0).count();
+    const double cpu = (s1.cpu_time_100ns - s0.cpu_time_100ns) / 1e7 / wall / platform::logical_cpu_count() * 100.0;
+    st = api.status();
+    std::printf("Idle: %.3f%% CPU (whole machine), private memory %.1f MB, %u threads, %u handles\n", cpu,
+                s1.private_bytes / 1048576.0, s1.threads, s1.handles);
+    std::printf("Live: %s\n", st["live"].dump().c_str());
+    log.info("live check: " + st["live"].dump());
+    api.cancel_and_wait();
 }
 
 void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log,
@@ -606,9 +712,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
                 options.tray = false;
             } else if (arg == "--index") {
                 options.index_once = true;
+            } else if (arg == "--live-check" && i + 1 < argc) {
+                options.live_check = argv[++i];
             }
         }
-        if (options.index_once) {
+        if (!options.live_check.empty()) {
+            live_check(data, options.live_check, log);
+            stop.request(exit_code::ok);
+        } else if (options.index_once) {
             index_once(log);
             stop.request(exit_code::ok);
         } else {
