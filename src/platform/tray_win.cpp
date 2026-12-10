@@ -97,6 +97,14 @@ TrayIcon::TrayIcon(Actions actions, Logger log) : actions_(std::move(actions)), 
 TrayIcon::~TrayIcon() { stop(); }
 
 void TrayIcon::start() {
+    // The tray uses the service's only window and does not need legacy system-wide hooks.
+    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY policy{};
+    policy.DisableExtensionPoints = 1;
+    if (!SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &policy, sizeof(policy))) {
+        const auto error = GetLastError();
+        log_("tray: could not disable legacy extension points (Windows error " + std::to_string(error) + ")");
+    }
+
     std::promise<void> ready;
     auto created = ready.get_future();
     thread_ = std::jthread([this, &ready] {
