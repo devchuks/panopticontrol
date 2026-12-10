@@ -22,7 +22,7 @@ const char* resource_name(Resource r) {
 }  // namespace
 
 std::string describe(const Violation& v) {
-    char buf[128];
+    char buf[768];  // a double printed with %f can be over 300 characters
     switch (v.resource) {
     case Resource::memory:
     case Resource::data_dir:

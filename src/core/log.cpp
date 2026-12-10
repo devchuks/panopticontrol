@@ -33,7 +33,7 @@ std::string utc_timestamp() {
 #else
     gmtime_r(&secs, &tm);
 #endif
-    char buf[32];
+    char buf[96];  // fits even if every field were a full-size int (GCC checks this)
     std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", tm.tm_year + 1900,
                   tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
                   static_cast<int>(millis));
