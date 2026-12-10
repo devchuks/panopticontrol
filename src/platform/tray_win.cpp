@@ -171,17 +171,34 @@ bool process_is_elevated() {
            elevation.TokenIsElevated != 0;
 }
 
-bool launch_program(const std::wstring& exe) {
+UniqueHandle start_program(const std::wstring& exe, const std::wstring& args) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::wstring command = L"\"" + exe + L"\"";
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        return false;
+    if (!args.empty()) {
+        command += L" " + args;
+    }
+    // Without CREATE_BREAKAWAY_FROM_JOB the child joins our job and gets our limits. Without
+    // NORMAL_PRIORITY_CLASS it would inherit our below-normal priority.
+    DWORD flags = CREATE_BREAKAWAY_FROM_JOB | NORMAL_PRIORITY_CLASS;
+    BOOL ok = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, flags, nullptr,
+                             nullptr, &si, &pi);
+    if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
+        // An outer job (one we were started in) doesn't allow breakaway. Start it anyway, in the job.
+        std::wstring retry = L"\"" + exe + L"\"" + (args.empty() ? L"" : L" " + args);
+        ok = CreateProcessW(exe.c_str(), retry.data(), nullptr, nullptr, FALSE, NORMAL_PRIORITY_CLASS,
+                            nullptr, nullptr, &si, &pi);
+    }
+    if (!ok) {
+        return UniqueHandle{};
     }
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
+    return UniqueHandle(pi.hProcess);
+}
+
+bool launch_program(const std::wstring& exe) {
+    return static_cast<bool>(start_program(exe));
 }
 
 }  // namespace pc::platform

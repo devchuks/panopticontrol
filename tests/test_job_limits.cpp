@@ -47,6 +47,12 @@ TEST(JobLimits, ProcessIsStoppedAtItsMemoryCap) {
     EXPECT_EQ(run_hog(L"64 256"), pc::exit_code::over_budget);
 }
 
+TEST(JobLimits, WindowStartedFromTheServiceIsOutsideItsLimits) {
+    // The tray starts the window with start_program. Under a 64 MB cap, the started copy must
+    // still be able to use 128 MB: it left the job. (This was the "black window" bug.)
+    EXPECT_EQ(run_hog(L"64 128 spawn"), pc::exit_code::ok);
+}
+
 TEST(JobLimits, ProcessUnderItsCapRunsNormally) {
     // Control case: 16 MB under a 64 MB cap works, so the test above isn't passing by accident.
     EXPECT_EQ(run_hog(L"64 16"), pc::exit_code::ok);

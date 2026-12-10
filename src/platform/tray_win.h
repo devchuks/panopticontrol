@@ -1,5 +1,7 @@
 #pragma once
 
+#include "platform/unique_handle.h"
+
 #ifdef _WIN32
 
 // The notification-area (tray) icon. Lives in the service so it shows whenever the service runs,
@@ -44,7 +46,13 @@ private:
 // True if this process runs elevated (as administrator).
 bool process_is_elevated();
 
-// Starts `exe` as a normal child process (no console, no handles inherited). Returns false on failure.
+// Starts `exe` (with optional `args`) as a normal child process: no handles inherited, normal
+// priority, and OUTSIDE this process's Job Object, so the window doesn't inherit the service's
+// 150 MB / 20% CPU limits (it needs more, and would start as a black window). Returns the
+// process handle, or an empty handle on failure (GetLastError tells why).
+UniqueHandle start_program(const std::wstring& exe, const std::wstring& args = {});
+
+// start_program, dropping the handle. Returns false on failure.
 bool launch_program(const std::wstring& exe);
 
 }  // namespace pc::platform

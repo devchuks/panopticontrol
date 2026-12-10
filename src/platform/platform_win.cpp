@@ -71,13 +71,19 @@ JobReport apply_job_limits(const JobLimits& limits) {
         return report;
     }
 
-    if (limits.process_memory_bytes > 0) {
+    {
+        // BREAKAWAY_OK: the one program the service starts on purpose (the window, via
+        // start_program) may leave the job. Without it the window would inherit the service's
+        // limits. Children started without CREATE_BREAKAWAY_FROM_JOB still stay inside.
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION ext{};
-        ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        ext.ProcessMemoryLimit = static_cast<SIZE_T>(limits.process_memory_bytes);
+        ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if (limits.process_memory_bytes > 0) {
+            ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            ext.ProcessMemoryLimit = static_cast<SIZE_T>(limits.process_memory_bytes);
+        }
         if (SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &ext,
                                     sizeof ext)) {
-            report.memory_capped = true;
+            report.memory_capped = limits.process_memory_bytes > 0;
         } else {
             report.errors += last_error_text("memory limit") + "; ";
         }
