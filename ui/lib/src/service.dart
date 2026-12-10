@@ -174,6 +174,7 @@ class ServiceConnection extends ChangeNotifier {
           _transport.send(subscribeMessage('subscribe', topics));
           _askForDataNow();
         }
+        loadIndexStatus(); // for the status bar's "Index:" text
       case 'event':
         _onTopic(m['topic'] as String, (m['data'] as Map).cast<String, dynamic>());
       case 'response':

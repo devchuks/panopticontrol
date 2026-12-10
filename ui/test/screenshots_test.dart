@@ -56,7 +56,9 @@ void main() {
       final key = GlobalKey();
       await tester.pumpWidget(
           RepaintBoundary(key: key, child: PanopticontrolApp(service: s, themes: ThemeController(theme))));
-      t.connectAndWelcome();
+      t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: const [
+        'system_info', 'process_history', 'status', 'refresh', 'index_status', 'index_start', 'index_cancel',
+        'search', 'folder', 'biggest', 'types']);
       for (var i = 0; i < 60; i++) {
         t.event('readings', {
           'cpu_percent': 14 + 8 * (i % 7) / 7 + (i % 3),
@@ -101,6 +103,47 @@ void main() {
           'graphics': ['Example GPU A', 'Example GPU B'],
           'displays': ['Built-in display'], 'audio': ['Speakers', 'Microphone'],
         }});
+      }
+      // Sample answers for the Search and Space pages (made-up files).
+      Map<String, Object?> f(String path, num gb, {bool dir = false, int files = 0, int age = 0}) => {
+            'name': path.substring(path.lastIndexOf('\\') + 1), 'path': path, 'dir': dir,
+            'size': gb * (1 << 30), 'allocated': gb * (1 << 30), 'modified': 1765000000 - age * 86400,
+            if (dir) 'files': files,
+          };
+      final samples = <String, Map<String, Object?>>{
+        'index_status': {'state': 'ready', 'elevated': true, 'files': 1284311, 'finished_at': 1765370000,
+          'seconds': 9.6, 'memory_bytes': 74 << 20, 'records_done': 0, 'records_total': 0},
+        'search': {'total': 412, 'took_ms': 38.0, 'items': [
+          f(r'C:\Users\me\Videos\holiday 2025.mp4', 3.2, age: 40),
+          f(r'C:\Users\me\Pictures\Holiday', 1.4, dir: true, files: 812, age: 40),
+          f(r'C:\Users\me\Documents\holiday budget.xlsx', 0.00004, age: 70),
+          f(r'C:\Users\me\Downloads\holiday-photos.zip', 0.9, age: 41),
+          f(r'C:\ProgramData\Apps\holiday_theme.dll', 0.0002, age: 300),
+        ]},
+        'folder': {'folder': f(r'C:\', 612, dir: true, files: 1284311), 'parent': null, 'items': [
+          f(r'C:\Users', 288, dir: true, files: 402113), f(r'C:\Windows', 41.2, dir: true, files: 512004),
+          f(r'C:\Program Files', 38.5, dir: true, files: 180221), f(r'C:\hiberfil.sys', 12.7),
+          f(r'C:\ProgramData', 11.9, dir: true, files: 90233), f(r'C:\pagefile.sys', 9.0),
+          f(r'C:\Program Files (x86)', 6.1, dir: true, files: 60012), f(r'C:\$Recycle.Bin', 2.3, dir: true, files: 214),
+        ]},
+        'biggest': {'items': [
+          f(r'C:\Users\me\VMs\test.vhdx', 64.0), f(r'C:\hiberfil.sys', 12.7), f(r'C:\pagefile.sys', 9.0),
+          f(r'C:\Users\me\Videos\holiday 2025.mp4', 3.2), f(r'C:\Users\me\Downloads\installer.iso', 2.8),
+        ]},
+        'types': {'categories': [
+          for (final (k, gb) in [('Disk images', 70.0), ('Video', 64.0), ('Programs', 52.0), ('System', 38.0),
+              ('Games', 31.0), ('Pictures', 18.0), ('Documents', 6.0), ('Other', 40.0)])
+            {'key': k, 'size': gb * (1 << 30), 'allocated': gb * (1 << 30), 'files': 1000},
+        ], 'extensions': []},
+      };
+      for (var round = 0; round < 3; round++) {
+        for (final r in t.ofType('request')) {
+          final data = samples[r['method']];
+          if (data == null || r['answered'] == true) continue;
+          r['answered'] = true;
+          t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': data});
+        }
+        await tester.pump();
       }
       await tester.pump();
       await tester.pump();

@@ -276,7 +276,7 @@ class StatusBar extends StatelessWidget {
         'This app: service ${formatBytes(s['private_bytes'] as num?)}'
             '${window == null ? '' : ', window ${formatBytes(window)}'}'
             ' · ${formatPercent(s['cpu_percent'] as num?, digits: 1)} CPU',
-      'Index: not built yet (batch 3)',
+      _indexText(service.fileIndex),
     ];
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
@@ -303,4 +303,21 @@ class StatusBar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// "Index: 1,284,311 files" style text for the status bar.
+String _indexText(Map<String, dynamic>? ix) {
+  final state = ix?['state'] as String?;
+  if (state == 'scanning') {
+    final total = (ix?['records_total'] as num?) ?? 0;
+    final done = (ix?['records_done'] as num?) ?? 0;
+    return 'Index: building${total == 0 ? '' : ' ${(100 * done / total).toStringAsFixed(0)}%'}';
+  }
+  if (state == 'ready') {
+    final files = ((ix?['files'] as num?) ?? 0).toInt();
+    final text = files >= 1000000 ? '${(files / 1e6).toStringAsFixed(2)} million' : '$files';
+    return 'Index: $text files, ${formatBytes(ix?['memory_bytes'] as num?)}';
+  }
+  if (state == 'failed') return 'Index: failed';
+  return 'Index: not built';
 }
