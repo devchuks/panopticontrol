@@ -26,6 +26,8 @@ if (Get-Process panopticontrol-service -ErrorAction SilentlyContinue) {
 }
 
 "Index check, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Set-Content -Encoding utf8 $out
-& $exe --index --no-tray 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $out -Append
-"Exit code: $LASTEXITCODE" | Tee-Object -FilePath $out -Append
+# Out-File -Encoding utf8: Windows PowerShell's Tee-Object would write UTF-16.
+& $exe --index --no-tray 2>&1 | ForEach-Object { "$_" } | ForEach-Object { Write-Host $_; $_ } |
+    Out-File -FilePath $out -Append -Encoding utf8
+"Exit code: $LASTEXITCODE" | ForEach-Object { Write-Host $_; $_ } | Out-File -FilePath $out -Append -Encoding utf8
 Write-Host "Saved to $out"

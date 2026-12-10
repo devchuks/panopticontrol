@@ -198,11 +198,15 @@ void index_once(pc::RotatingLog& log) {
     options.max_index_bytes = index_headroom();
     std::printf("Reading the C: file table (read-only)...\n");
     const auto before = platform::sample_own_process().private_bytes;
-    auto out = scan_mft(volume, options, {}, [](const ScanProgress& p) {
-        std::printf("\r  %llu / %llu records", static_cast<unsigned long long>(p.records_done),
-                    static_cast<unsigned long long>(p.records_total));
+    int shown = -1;
+    auto out = scan_mft(volume, options, {}, [&shown](const ScanProgress& p) {
+        // One line per 10% (pass 1 counts, pass 2 builds), so a saved log stays short.
+        const int tenth = p.records_total == 0 ? 0 : static_cast<int>(10 * p.records_done / p.records_total);
+        if (tenth != shown) {
+            shown = tenth;
+            std::printf("  %d%%\n", tenth * 10);
+        }
     });
-    std::printf("\n");
     const auto& counted = out.stats.counted;
     std::printf("Counted: %llu record slots, %llu names (%.1f MB of names), %llu folders; build needs up to %.1f MB, allowed %.1f MB\n",
                 static_cast<unsigned long long>(counted.slots), static_cast<unsigned long long>(counted.names),
