@@ -40,6 +40,8 @@ add_library(panopticore STATIC
   src/core/mft_parser.cpp
   src/core/mft_scan.cpp
   src/core/file_index.cpp
+  src/core/change_journal.cpp
+  src/core/file_index_snapshot.cpp
   src/core/file_types.cpp
   src/core/gpu_usage.cpp
   src/ipc/protocol.cpp
