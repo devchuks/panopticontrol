@@ -119,26 +119,27 @@ public:
 private:
     friend class FileIndexBuilder;
 
-    struct Record {  // one per MFT record, shared by all its names (20 bytes)
-        std::uint32_t size_low = 0, size_high = 0;
+    struct Record {  // one per MFT record slot, shared by all its names (16 bytes)
+        std::uint32_t size_low = 0;      // folders: their slot number instead (folders have no data)
+        std::uint16_t size_high = 0;     // 48-bit sizes: up to 256 TB
+        std::uint8_t flags = 0;          // record_flag
+        std::uint8_t pad = 0;
         std::uint32_t allocated_clusters = 0;
-        std::uint32_t modified = 0;  // Unix seconds, unsigned (good until 2106)
-        std::uint16_t flags = 0;     // record_flag
-        std::uint16_t sequence = 0;
+        std::uint32_t modified = 0;      // Unix seconds, unsigned (good until 2106)
         std::uint64_t size() const { return (std::uint64_t{size_high} << 32) | size_low; }
     };
-    struct Entry {  // one per name (16 bytes)
+    struct Entry {  // one per name (16 bytes); kept in MFT order, so names are read front to back
         std::uint32_t name_offset = 0;
         std::uint16_t name_length = 0;
         std::uint16_t flags = 0;  // entry_flag
-        DirId parent = no_id;
+        DirId parent = no_id;     // while building: the parent's record number
         std::uint32_t record = 0;
     };
     struct Dir {  // one per folder (48 bytes)
         EntryId entry = no_id;
-        EntryId first_child = 0;
+        std::uint32_t first_child = 0;  // index into children_
         std::uint32_t child_count = 0;
-        std::uint32_t pre = no_id;   // pre-order number; a folder's subtree is [pre, last]
+        std::uint32_t pre = no_id;      // pre-order number; a folder's subtree is [pre, last]
         std::uint32_t last = no_id;
         std::uint32_t pad = 0;
         std::uint64_t files = 0;
@@ -156,34 +157,43 @@ private:
     std::uint32_t cluster_bytes_ = 4096;
     std::vector<char> names_;
     std::vector<Record> records_;
-    std::vector<Entry> entries_;     // sorted by parent folder
+    std::vector<Entry> entries_;
+    std::vector<EntryId> children_;  // entries grouped by parent folder (see Dir::first_child)
     std::vector<Dir> dirs_;          // 0 = root, 1 = <orphaned>
     std::vector<std::uint32_t> dir_by_pre_;  // pre-order number -> DirId
+};
+
+// What a first pass over the MFT counted, so the builder can reserve exactly and the scan can
+// refuse before building if it won't fit.
+struct IndexSizes {
+    std::uint64_t slots = 0;       // MFT record slots (used or not)
+    std::uint64_t names = 0;       // long names in use (one entry each)
+    std::uint64_t name_bytes = 0;  // their UTF-8 length, all together
+    std::uint64_t folders = 0;
 };
 
 // Feeds records in, any order (extension records may come before or after their base record),
 // then builds the index.
 class FileIndexBuilder {
 public:
-    FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, std::size_t expected_records);
+    FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, const IndexSizes& expected);
+    FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, std::size_t expected_slots);
 
     void add(std::uint64_t record_number, const ParsedRecord& record);
     FileIndex finish();
 
-    // Rough bytes needed for an index of this many MFT records (used to refuse a scan that
-    // would not fit in the memory cap). Based on ~22 name bytes per file on average.
-    static std::uint64_t estimate_bytes(std::uint64_t records);
+    // Most memory the build will hold at once for an index of this size (with some slack).
+    static std::uint64_t peak_bytes(const IndexSizes& sizes);
+    // Count one record into `sizes` (the first pass).
+    static void count(const ParsedRecord& record, IndexSizes& sizes);
 
 private:
-    struct Pending {  // a name waiting for its parent folder to be known
-        std::uint32_t parent_record;
-        std::uint16_t parent_sequence;
-    };
     void ensure_record(std::uint64_t number);
 
     FileIndex index_;
-    std::vector<std::uint8_t> state_;  // per record: bit0 base seen, bit1 directory, bit2 in use
-    std::vector<Pending> pending_;     // parallel to index_.entries_ while building
+    std::vector<std::uint8_t> state_;        // per slot: base seen, directory, first name taken
+    std::vector<std::uint16_t> sequence_;    // per slot: its sequence number (to spot reused parents)
+    std::vector<std::uint16_t> parent_seq_;  // per entry: the parent reference's sequence number
 };
 
 // UTF-16 (as stored by NTFS) to UTF-8; unpaired surrogates become U+FFFD.

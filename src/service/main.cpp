@@ -203,6 +203,11 @@ void index_once(pc::RotatingLog& log) {
                     static_cast<unsigned long long>(p.records_total));
     });
     std::printf("\n");
+    const auto& counted = out.stats.counted;
+    std::printf("Counted: %llu record slots, %llu names (%.1f MB of names), %llu folders; build needs up to %.1f MB, allowed %.1f MB\n",
+                static_cast<unsigned long long>(counted.slots), static_cast<unsigned long long>(counted.names),
+                counted.name_bytes / 1048576.0, static_cast<unsigned long long>(counted.folders),
+                out.stats.peak_estimate / 1048576.0, options.max_index_bytes / 1048576.0);
     if (!out.index) {
         std::printf("Failed: %s\n", out.error.c_str());
         log.warn("index: " + out.error);

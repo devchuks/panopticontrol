@@ -86,7 +86,9 @@ TEST(MftScan, ReadsAFragmentedTableIntoAFolderTree) {
     EXPECT_EQ(out.stats.extension_records, 1u);
     EXPECT_EQ(out.stats.records_in_use, 14u);
     ASSERT_FALSE(progress.empty());
-    EXPECT_EQ(progress.back().records_done, 32u);
+    EXPECT_EQ(progress.back().records_done, 64u);  // two passes over 32 records
+    EXPECT_EQ(out.stats.counted.names, 14u);  // includes the root's own "." (a slight overestimate)
+    EXPECT_EQ(out.stats.counted.folders, 3u);
     EXPECT_GE(volume.reads, 8);
 
     const auto notes = find(ix, "notes.txt");
@@ -165,7 +167,7 @@ TEST(MftScan, RefusesWhenTheIndexWouldNotFitInMemory) {
     const auto out = scan(volume, {.max_index_bytes = 1000});
     EXPECT_FALSE(out.index);
     EXPECT_NE(out.error.find("memory"), std::string::npos);
-    EXPECT_EQ(volume.reads, 0);
+    EXPECT_GT(out.stats.counted.names, 0u);  // it counted first, then refused before building
 }
 
 TEST(MftScan, ReportsReadErrorsAndUnsupportedLayouts) {

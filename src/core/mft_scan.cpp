@@ -62,63 +62,81 @@ ScanOutcome scan_mft(VolumeReader& volume, const ScanOptions& options, std::stop
     const std::uint64_t total = std::min<std::uint64_t>(geo->mft_valid_bytes / record_bytes, extent_records);
     stats.records_total = total;
 
-    const auto needed = FileIndexBuilder::estimate_bytes(total);
-    if (needed > options.max_index_bytes) {
-        out.error = "The file list would need about " + mb(needed) + " of memory, more than the " +
-                    mb(options.max_index_bytes) + " the app may use for it. Nothing was read.";
-        return out;
-    }
-
     const std::size_t step = std::max<std::size_t>(record_bytes, geo->bytes_per_sector);
     const std::size_t chunk = std::max(step, options.chunk_bytes / step * step);
     AlignedBuffer buffer(chunk);
-    FileIndexBuilder builder(options.drive, geo->bytes_per_cluster, static_cast<std::size_t>(total));
     ParsedRecord parsed;
-    ScanProgress p{0, total};
-    std::uint64_t record_number = 0;
+    ScanProgress p{0, total * 2};
 
-    for (const auto& extent : *extents) {
-        const std::uint64_t extent_bytes = extent.clusters * geo->bytes_per_cluster;
-        if (extent.first_cluster == DiskExtent::hole) {
-            record_number += extent_bytes / record_bytes;
-            continue;
-        }
-        const std::uint64_t start = extent.first_cluster * geo->bytes_per_cluster;
-        for (std::uint64_t done = 0; done < extent_bytes && record_number < total;) {
-            if (stop.stop_requested()) {
-                out.cancelled = true;
-                return out;
+    // Calls visit(record_number) for every record that parsed, in MFT order. False on a read
+    // error or cancel (out says which).
+    auto pass = [&](int number, const auto& visit) -> bool {
+        std::uint64_t record_number = 0;
+        for (const auto& extent : *extents) {
+            const std::uint64_t extent_bytes = extent.clusters * geo->bytes_per_cluster;
+            if (extent.first_cluster == DiskExtent::hole) {
+                record_number += extent_bytes / record_bytes;
+                continue;
             }
-            const std::uint64_t records_left = total - record_number;
-            const std::size_t n = static_cast<std::size_t>(
-                std::min<std::uint64_t>({chunk, extent_bytes - done, records_left * record_bytes}));
-            const std::size_t read_n = (n + step - 1) / step * step;  // whole sectors
-            auto t0 = Clock::now();
-            if (!volume.read(start + done, {buffer.data, read_n})) {
-                out.error = "Reading the file table failed: " + volume.last_error();
-                return out;
-            }
-            stats.read_seconds += seconds_since(t0);
-            stats.bytes_read += read_n;
-
-            t0 = Clock::now();
-            for (std::size_t off = 0; off + record_bytes <= n; off += record_bytes, ++record_number) {
-                std::span<std::byte> rec{buffer.data + off, record_bytes};
-                if (std::to_integer<char>(rec[0]) != 'F') continue;  // never used (zeros) or not a record
-                if (!restore_mft_record(rec) || !parse_file_record(rec, parsed)) {
-                    ++stats.damaged;
-                    continue;
+            const std::uint64_t start = extent.first_cluster * geo->bytes_per_cluster;
+            for (std::uint64_t done = 0; done < extent_bytes && record_number < total;) {
+                if (stop.stop_requested()) {
+                    out.cancelled = true;
+                    return false;
                 }
-                if (!parsed.in_use) continue;
-                ++stats.records_in_use;
-                if (parsed.base.record != 0) ++stats.extension_records;
-                builder.add(record_number, parsed);
+                const std::uint64_t records_left = total - record_number;
+                const std::size_t n = static_cast<std::size_t>(
+                    std::min<std::uint64_t>({chunk, extent_bytes - done, records_left * record_bytes}));
+                const std::size_t read_n = (n + step - 1) / step * step;  // whole sectors
+                auto t0 = Clock::now();
+                if (!volume.read(start + done, {buffer.data, read_n})) {
+                    out.error = "Reading the file table failed: " + volume.last_error();
+                    return false;
+                }
+                stats.read_seconds += seconds_since(t0);
+                stats.bytes_read += read_n;
+
+                t0 = Clock::now();
+                for (std::size_t off = 0; off + record_bytes <= n; off += record_bytes, ++record_number) {
+                    std::span<std::byte> rec{buffer.data + off, record_bytes};
+                    if (std::to_integer<char>(rec[0]) != 'F') continue;  // never used (zeros) or not a record
+                    if (!restore_mft_record(rec) || !parse_file_record(rec, parsed)) {
+                        if (number == 2) ++stats.damaged;
+                        continue;
+                    }
+                    visit(record_number);
+                }
+                stats.parse_seconds += seconds_since(t0);
+                done += n;
+                p.records_done = (number - 1) * total + record_number;
+                if (progress) progress(p);
             }
-            stats.parse_seconds += seconds_since(t0);
-            done += n;
-            p.records_done = record_number;
-            if (progress) progress(p);
         }
+        return true;
+    };
+
+    // Pass 1: count, then decide whether it fits.
+    IndexSizes sizes;
+    sizes.slots = total;
+    if (!pass(1, [&](std::uint64_t) { FileIndexBuilder::count(parsed, sizes); })) return out;
+    stats.counted = sizes;
+    stats.peak_estimate = FileIndexBuilder::peak_bytes(sizes);
+    if (stats.peak_estimate > options.max_index_bytes) {
+        out.error = "The file list would need about " + mb(stats.peak_estimate) + " of memory for " +
+                    std::to_string(sizes.names) + " names, more than the " + mb(options.max_index_bytes) +
+                    " the app may use for it. Nothing was kept.";
+        return out;
+    }
+
+    // Pass 2: build.
+    FileIndexBuilder builder(options.drive, geo->bytes_per_cluster, sizes);
+    if (!pass(2, [&](std::uint64_t record_number) {
+            if (!parsed.in_use) return;
+            ++stats.records_in_use;
+            if (parsed.base.record != 0) ++stats.extension_records;
+            builder.add(record_number, parsed);
+        })) {
+        return out;
     }
 
     const auto t0 = Clock::now();

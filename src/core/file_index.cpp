@@ -105,25 +105,68 @@ std::uint32_t filetime_to_unix(std::uint64_t filetime) {
 
 // ---------- builder ----------
 
-FileIndexBuilder::FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, std::size_t expected_records) {
+namespace {
+std::size_t utf8_length(std::u16string_view text) {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char16_t c = text[i];
+        if (c < 0x80) {
+            n += 1;
+        } else if (c < 0x800) {
+            n += 2;
+        } else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size() && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
+            n += 4;
+            ++i;
+        } else {
+            n += 3;
+        }
+    }
+    return n;
+}
+}  // namespace
+
+FileIndexBuilder::FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, const IndexSizes& expected) {
     index_.drive_ = std::move(drive);
     index_.cluster_bytes_ = cluster_bytes == 0 ? 4096 : cluster_bytes;
-    index_.records_.reserve(expected_records);
-    state_.reserve(expected_records);
-    index_.entries_.reserve(expected_records + expected_records / 16);
-    pending_.reserve(expected_records + expected_records / 16);
-    index_.names_.reserve(expected_records * 20);
+    const auto slots = static_cast<std::size_t>(std::max<std::uint64_t>(expected.slots, root_record + 1));
+    index_.records_.reserve(slots);
+    state_.reserve(slots);
+    sequence_.reserve(slots);
+    const auto names = static_cast<std::size_t>(expected.names + 2);
+    index_.entries_.reserve(names);
+    parent_seq_.reserve(names);
+    index_.names_.reserve(static_cast<std::size_t>(expected.name_bytes) + index_.drive_.size() + 16);
 }
 
-std::uint64_t FileIndexBuilder::estimate_bytes(std::uint64_t records) {
-    // Record 20 + state 1 + entry 16 + pending 6 (build only) + names ~22 + folders ~7.
-    return records * 72;
+FileIndexBuilder::FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, std::size_t expected_slots)
+    : FileIndexBuilder(std::move(drive), cluster_bytes,
+                       IndexSizes{expected_slots, expected_slots, expected_slots * 20, expected_slots / 10}) {}
+
+void FileIndexBuilder::count(const ParsedRecord& rec, IndexSizes& sizes) {
+    if (!rec.in_use) return;
+    if (rec.base.record == 0 && rec.is_directory) ++sizes.folders;
+    for (const auto& n : rec.names) {
+        if (n.space == NameSpace::dos) continue;
+        ++sizes.names;
+        sizes.name_bytes += utf8_length(n.name);
+    }
+}
+
+std::uint64_t FileIndexBuilder::peak_bytes(const IndexSizes& s) {
+    // While adding: per slot a Record + state + sequence; per name an Entry + parent sequence;
+    // the names. While finishing, the parent sequences are freed before the children list
+    // (4 bytes per name) and the folder table are made.
+    const std::uint64_t per_slot = sizeof(FileIndex::Record) + 1 + 2;
+    const std::uint64_t base = s.slots * per_slot + s.names * sizeof(FileIndex::Entry) + s.name_bytes;
+    const std::uint64_t finishing = std::max<std::uint64_t>(s.names * 2, s.names * 4 + s.folders * (sizeof(FileIndex::Dir) + 4));
+    return (base + finishing) * 105 / 100;  // 5% slack for heap overhead
 }
 
 void FileIndexBuilder::ensure_record(std::uint64_t number) {
     if (number >= index_.records_.size()) {
         index_.records_.resize(number + 1);
         state_.resize(number + 1, 0);
+        sequence_.resize(number + 1, 0);
     }
 }
 
@@ -139,11 +182,11 @@ void FileIndexBuilder::add(std::uint64_t record_number, const ParsedRecord& rec)
     if (is_base) {
         st |= seen_base;
         if (rec.is_directory) st |= seen_directory;
-        r.sequence = rec.sequence;
+        sequence_[target] = rec.sequence;
     }
     if (rec.has_standard_info) {
         r.modified = filetime_to_unix(rec.modified);
-        std::uint16_t f = r.flags & record_flag::wof;
+        unsigned f = r.flags & record_flag::wof;
         if (rec.attributes & attr::hidden) f |= record_flag::hidden;
         if (rec.attributes & attr::system) f |= record_flag::system;
         if (rec.attributes & attr::readonly) f |= record_flag::readonly;
@@ -151,15 +194,16 @@ void FileIndexBuilder::add(std::uint64_t record_number, const ParsedRecord& rec)
         if (rec.attributes & attr::compressed) f |= record_flag::compressed;
         if (rec.attributes & attr::sparse) f |= record_flag::sparse;
         if (rec.attributes & attr::encrypted) f |= record_flag::encrypted;
-        r.flags = f;
+        r.flags = static_cast<std::uint8_t>(f);
     }
     if (rec.has_data) {
-        r.size_low = static_cast<std::uint32_t>(rec.data_size);
-        r.size_high = static_cast<std::uint32_t>(rec.data_size >> 32);
+        const auto size = std::min<std::uint64_t>(rec.data_size, 0xFFFF'FFFF'FFFFull);
+        r.size_low = static_cast<std::uint32_t>(size);
+        r.size_high = static_cast<std::uint16_t>(size >> 32);
         r.allocated_clusters += clusters_for(rec.data_allocated, index_.cluster_bytes_);
     }
     if (rec.has_wof) {
-        r.flags |= record_flag::wof;
+        r.flags = static_cast<std::uint8_t>(r.flags | record_flag::wof);
         r.allocated_clusters += clusters_for(rec.wof_allocated, index_.cluster_bytes_);
     }
     for (const auto& n : rec.names) {
@@ -171,9 +215,9 @@ void FileIndexBuilder::add(std::uint64_t record_number, const ParsedRecord& rec)
         e.name_length = static_cast<std::uint16_t>(
             std::min<std::size_t>(index_.names_.size() - e.name_offset, 0xFFFF));
         e.record = static_cast<std::uint32_t>(target);
+        e.parent = n.parent.record >= no_id ? no_id : static_cast<std::uint32_t>(n.parent.record);
         index_.entries_.push_back(e);
-        pending_.push_back({n.parent.record >= no_id ? no_id : static_cast<std::uint32_t>(n.parent.record),
-                            n.parent.sequence});
+        parent_seq_.push_back(n.parent.sequence);
     }
 }
 
@@ -194,14 +238,53 @@ FileIndex FileIndexBuilder::finish() {
         if (st & seen_first_name) e.flags |= entry_flag::extra_link;
         st |= seen_first_name;
         entries[kept] = e;
-        pending_[kept] = pending_[i];
+        parent_seq_[kept] = parent_seq_[i];
         ++kept;
     }
     entries.resize(kept);
-    pending_.resize(kept);
+    parent_seq_.resize(kept);
 
     // 2. Folder slots: 0 = root, 1 = <orphaned>, then one per folder. A folder record has no
     //    file data, so its size field holds its slot number.
+    ix.dirs_.assign(2, {});
+    records[root_record].size_low = 0;
+    records[root_record].size_high = 0;
+    std::size_t folders = 2;
+    for (const auto& e : entries) {
+        if ((e.flags & entry_flag::directory) && !(e.flags & entry_flag::extra_link) && e.record != root_record) {
+            ++folders;
+        }
+    }
+    ix.dirs_.reserve(folders);
+    for (const auto& e : entries) {
+        if ((e.flags & entry_flag::directory) && !(e.flags & entry_flag::extra_link) && e.record != root_record) {
+            records[e.record].size_low = static_cast<std::uint32_t>(ix.dirs_.size());
+            records[e.record].size_high = 0;
+            ix.dirs_.emplace_back();
+        }
+    }
+    auto slot_of_record = [&](std::uint32_t record) -> DirId {
+        return record == root_record ? DirId{0} : records[record].size_low;
+    };
+
+    // 3. Resolve each name's parent folder. A missing, reused (sequence changed) or non-folder
+    //    parent sends the name to <orphaned>.
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        auto& e = entries[i];
+        const std::uint32_t pr = e.parent;
+        const bool ok = pr < records.size() && (state_[pr] & seen_base) && (state_[pr] & seen_directory) &&
+                        sequence_[pr] == parent_seq_[i] && !(pr == e.record && pr != root_record);
+        if (ok) {
+            e.parent = slot_of_record(pr);
+        } else {
+            e.parent = orphan_dir;
+            e.flags |= entry_flag::orphaned;
+        }
+    }
+    std::vector<std::uint16_t>().swap(parent_seq_);
+    std::vector<std::uint16_t>().swap(sequence_);
+
+    // The root and <orphaned> get names of their own (the root's name is the drive).
     auto add_synthetic = [&](std::string_view name, DirId parent) {
         FileIndex::Entry e;
         e.name_offset = static_cast<std::uint32_t>(ix.names_.size());
@@ -211,80 +294,42 @@ FileIndex FileIndexBuilder::finish() {
         e.parent = parent;
         e.record = static_cast<std::uint32_t>(root_record);
         entries.push_back(e);
-        pending_.push_back({no_id, 0});
     };
-    ix.dirs_.assign(2, {});
-    records[root_record].size_low = 0;
-    records[root_record].size_high = 0;
     add_synthetic(ix.drive_, no_id);
     add_synthetic("<orphaned>", 0);
-    for (const auto& e : entries) {
-        if ((e.flags & entry_flag::directory) && !(e.flags & (entry_flag::extra_link | entry_flag::synthetic)) &&
-            e.record != root_record) {
-            records[e.record].size_low = static_cast<std::uint32_t>(ix.dirs_.size());
-            records[e.record].size_high = 0;
-            ix.dirs_.emplace_back();
-        }
-    }
-    auto slot_of_record = [&](std::uint32_t record) -> DirId {
-        if (record == root_record) return 0;
-        return records[record].size_low;
-    };
 
-    // 3. Resolve each name's parent folder. A missing, reused (sequence changed) or non-folder
-    //    parent sends the name to <orphaned>.
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        auto& e = entries[i];
-        if (e.flags & entry_flag::synthetic) continue;
-        const auto [pr, pseq] = pending_[i];
-        const bool ok = pr < records.size() && (state_[pr] & seen_base) && (state_[pr] & seen_directory) &&
-                        records[pr].sequence == pseq && !(pr == e.record && pr != root_record);
-        if (ok) {
-            e.parent = slot_of_record(pr);
-        } else {
-            e.parent = orphan_dir;
-            e.flags |= entry_flag::orphaned;
-        }
-    }
-    std::vector<Pending>().swap(pending_);
-
-    // 4. Store children next to each other: sort names by parent folder.
-    std::sort(entries.begin(), entries.end(), [](const FileIndex::Entry& a, const FileIndex::Entry& b) {
-        return a.parent != b.parent ? a.parent < b.parent : a.name_offset < b.name_offset;
-    });
-    // Rewrite the name buffer in the same order, so a search reads memory front to back instead
-    // of jumping around (measured: about 3x faster on a million names).
-    {
-        std::vector<char> ordered;
-        ordered.reserve(ix.names_.size());
-        for (auto& e : entries) {
-            const auto offset = static_cast<std::uint32_t>(ordered.size());
-            ordered.insert(ordered.end(), ix.names_.begin() + e.name_offset,
-                           ix.names_.begin() + e.name_offset + e.name_length);
-            e.name_offset = offset;
-        }
-        ix.names_.swap(ordered);
-    }
     auto entry_slot = [&](const FileIndex::Entry& e) -> DirId {
         if (!(e.flags & entry_flag::directory) || (e.flags & entry_flag::extra_link)) return no_id;
         if (e.flags & entry_flag::synthetic) return e.parent == no_id ? 0 : orphan_dir;
         return slot_of_record(e.record);
     };
+
+    // 4. Children lists: each folder's names next to each other in children_ (counting sort by
+    //    parent). The entries themselves stay in MFT order, so a search reads names front to back.
     for (EntryId i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
         if (const auto slot = entry_slot(e); slot != no_id) ix.dirs_[slot].entry = i;
-        if (e.parent != no_id) {
-            auto& parent = ix.dirs_[e.parent];
-            if (parent.child_count == 0) parent.first_child = i;
-            ++parent.child_count;
-        }
+        if (e.parent != no_id) ++ix.dirs_[e.parent].child_count;
+    }
+    std::uint32_t next_start = 0;
+    for (auto& d : ix.dirs_) {
+        d.first_child = next_start;
+        next_start += d.child_count;
+        d.child_count = 0;
+    }
+    ix.children_.resize(next_start);
+    for (EntryId i = 0; i < entries.size(); ++i) {
+        const auto parent = entries[i].parent;
+        if (parent == no_id) continue;
+        auto& d = ix.dirs_[parent];
+        ix.children_[d.first_child + d.child_count++] = i;
     }
 
     // 5. Pre-order numbers (depth-first from the root). Folders caught in a damaged loop are
     //    never reached; they keep no number and add to no total.
     ix.dir_by_pre_.clear();
     ix.dir_by_pre_.reserve(ix.dirs_.size());
-    std::vector<std::pair<DirId, EntryId>> stack;
+    std::vector<std::pair<DirId, std::uint32_t>> stack;
     ix.dirs_[0].pre = 0;
     ix.dir_by_pre_.push_back(0);
     stack.push_back({0, ix.dirs_[0].first_child});
@@ -292,7 +337,7 @@ FileIndex FileIndexBuilder::finish() {
         auto& [dir, next] = stack.back();
         const auto& d = ix.dirs_[dir];
         if (next < d.first_child + d.child_count) {
-            const auto child = entry_slot(entries[next++]);
+            const auto child = entry_slot(entries[ix.children_[next++]]);
             if (child != no_id && ix.dirs_[child].pre == no_id) {
                 ix.dirs_[child].pre = static_cast<std::uint32_t>(ix.dir_by_pre_.size());
                 ix.dir_by_pre_.push_back(child);
@@ -332,7 +377,8 @@ std::uint64_t FileIndex::file_count() const { return dirs_.empty() ? 0 : dirs_[0
 
 std::size_t FileIndex::memory_bytes() const {
     return names_.capacity() + records_.capacity() * sizeof(Record) + entries_.capacity() * sizeof(Entry) +
-           dirs_.capacity() * sizeof(Dir) + dir_by_pre_.capacity() * sizeof(std::uint32_t);
+           children_.capacity() * sizeof(EntryId) + dirs_.capacity() * sizeof(Dir) +
+           dir_by_pre_.capacity() * sizeof(std::uint32_t);
 }
 
 std::optional<DirId> FileIndex::dir_of(EntryId id) const {
@@ -417,7 +463,8 @@ std::optional<DirId> FileIndex::find_dir(std::string_view text) const {
         }
         const auto& d = dirs_[current];
         std::optional<DirId> found;
-        for (EntryId i = d.first_child; i < d.first_child + d.child_count; ++i) {
+        for (std::uint32_t c = d.first_child; c < d.first_child + d.child_count; ++c) {
+            const EntryId i = children_[c];
             if (iequals(name_of(entries_[i]), part)) {
                 if (const auto slot = dir_of(i)) {
                     found = slot;
@@ -442,7 +489,8 @@ std::vector<EntryId> FileIndex::children(DirId dir, std::size_t limit) const {
     std::vector<EntryId> out;
     if (dir >= dirs_.size()) return out;
     const auto& d = dirs_[dir];
-    for (EntryId i = d.first_child; i < d.first_child + d.child_count; ++i) {
+    for (std::uint32_t c = d.first_child; c < d.first_child + d.child_count; ++c) {
+        const EntryId i = children_[c];
         const auto& e = entries_[i];
         if ((e.flags & entry_flag::synthetic) && dirs_[orphan_dir].child_count == 0) continue;  // empty <orphaned>
         out.push_back(i);

@@ -125,7 +125,9 @@ TEST(FileIndexApi, RefusesAScanThatWouldNotFit) {
     options.memory_headroom = [] { return std::uint64_t{100}; };
     pc::ipc::FileIndexApi api(pool, small_drive, options, [](const json&) {});
     api.handle("index_start", nullptr);
-    api.cancel_and_wait();
+    for (int i = 0; i < 500 && api.status()["state"] == "scanning"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     EXPECT_EQ(api.status()["state"], "failed");
     EXPECT_NE(api.status()["error"].get<std::string>().find("memory"), std::string::npos);
 }
