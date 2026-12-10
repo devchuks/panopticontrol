@@ -90,7 +90,7 @@ ProcessPoll ProcessMonitor::poll() {
                                     : ProcessSignature{id.started ? SignatureStatus::pending
                                                                   : SignatureStatus::unavailable, {}};
         ProcessUsage usage{id, input.name, cpu, input.ram_bytes};
-        rows.try_emplace(id.pid, ProcessRow{usage, input.parent, 0, signature});
+        rows.try_emplace(id.pid, ProcessRow{usage, input.parent, 0, signature, input.path});
         if (!id.started) {
             continue;
         }

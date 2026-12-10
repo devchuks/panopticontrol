@@ -16,6 +16,7 @@ const char* signature_name(SignatureStatus s) {
     case SignatureStatus::pending: return "pending";
     case SignatureStatus::signed_file: return "signed";
     case SignatureStatus::unsigned_file: return "unsigned";
+    case SignatureStatus::store_app: return "store";
     case SignatureStatus::unavailable: return "unavailable";
     }
     return "unavailable";
@@ -85,7 +86,7 @@ json processes_to_json(const ProcessPoll& poll, const ProcessGpuUse* gpu) {
         j["parent"] = row.parent;
         j["depth"] = row.depth;
         j["signature"] = signature_name(row.signature.status);
-        j["path"] = row.signature.path;
+        j["path"] = row.path.empty() ? row.signature.path : row.path;
         rows.push_back(std::move(j));
     }
     return json{{"processes", rows}, {"gpus", gpu ? json(gpu->adapters) : json(nullptr)}};

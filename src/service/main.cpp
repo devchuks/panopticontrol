@@ -102,6 +102,7 @@ const char* signature_label(pc::SignatureStatus status) {
     case pc::SignatureStatus::pending: return "checking signature";
     case pc::SignatureStatus::signed_file: return "signed";
     case pc::SignatureStatus::unsigned_file: return "no signature found";
+    case pc::SignatureStatus::store_app: return "Store app";
     case pc::SignatureStatus::unavailable: return "signature unavailable";
     }
     return "signature unavailable";

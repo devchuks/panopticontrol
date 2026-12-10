@@ -1,9 +1,11 @@
 #include "platform/windows_process_source.h"
 
 #include "core/process_monitor.h"
+#include "core/store_app.h"
 #include "platform/platform.h"
 #include "platform/unique_handle.h"
 
+#include <appmodel.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
 #include <mscat.h>
@@ -152,6 +154,24 @@ SignatureStatus file_signature(const std::wstring& path) {
 
 }  // namespace
 
+// The full path of a process's program file, or empty.
+std::wstring image_path(HANDLE process) {
+    std::wstring path(1024, L'\0');
+    DWORD length = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return {};
+        }
+        path.resize(32768);
+        length = static_cast<DWORD>(path.size());
+        if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) {
+            return {};
+        }
+    }
+    path.resize(length);
+    return path;
+}
+
 std::optional<ProcessList> WindowsProcessSource::snapshot() {
     FILETIME snapshot_started{};
     GetSystemTimeAsFileTime(&snapshot_started);
@@ -176,6 +196,9 @@ std::optional<ProcessList> WindowsProcessSource::snapshot() {
             }
             item.started = ticks(start);
             item.cpu_time = ticks(kernel) + ticks(user);
+            const ProcessId id{item.pid, *item.started};
+            const auto known = paths_.find(id);
+            item.path = known != paths_.end() ? known->second : utf8(image_path(process.get()));
             PROCESS_MEMORY_COUNTERS memory{};
             memory.cb = sizeof(memory);
             if (GetProcessMemoryInfo(process.get(), &memory, sizeof(memory))) {
@@ -186,6 +209,12 @@ std::optional<ProcessList> WindowsProcessSource::snapshot() {
     }
     if (list.items.empty()) {
         return std::nullopt;
+    }
+    paths_.clear();  // keep only processes that still exist
+    for (const auto& item : list.items) {
+        if (item.started && !item.path.empty()) {
+            paths_.emplace(ProcessId{item.pid, *item.started}, item.path);
+        }
     }
     return list;
 }
@@ -198,20 +227,21 @@ ProcessSignature WindowsProcessSource::signature(ProcessId id) {
         return {};
     }
 
-    std::wstring path(1024, L'\0');
-    DWORD length = static_cast<DWORD>(path.size());
-    if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &length)) {
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-            return {};
-        }
-        path.resize(32768);
-        length = static_cast<DWORD>(path.size());
-        if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &length)) {
-            return {};
+    const auto path = image_path(process.get());
+    if (path.empty()) {
+        return {};
+    }
+    auto status = file_signature(path);
+    const auto text = utf8(path);
+    if (status == SignatureStatus::unsigned_file && in_store_app_folder(text)) {
+        // Only Windows can give a process package identity, so this can't be faked by copying a
+        // program into a folder that happens to be called WindowsApps.
+        UINT32 chars = 0;
+        if (GetPackageFullName(process.get(), &chars, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
+            status = SignatureStatus::store_app;
         }
     }
-    path.resize(length);
-    return {file_signature(path), utf8(path)};
+    return {status, text};
 }
 
 }  // namespace pc

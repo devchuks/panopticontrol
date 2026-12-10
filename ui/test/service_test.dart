@@ -90,4 +90,11 @@ void main() {
   test('requests before the hello is answered fail at once', () {
     expect(s.request('status'), throwsA(isA<StateError>()));
   });
+
+  test('opening a page asks the service for data now instead of waiting for its next tick', () {
+    t.connectAndWelcome(methods: const ['system_info', 'refresh']);
+    s.showPageTopics({'processes'});
+    final refreshes = t.ofType('request').where((m) => m['method'] == 'refresh');
+    expect(refreshes.length, 2); // once on connect, once for the new page
+  });
 }

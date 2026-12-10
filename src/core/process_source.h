@@ -22,6 +22,7 @@ struct ProcessInput {
     std::optional<std::uint64_t> started;
     std::optional<std::uint64_t> cpu_time;  // Cumulative CPU time in 100 ns units.
     std::optional<std::uint64_t> ram_bytes;
+    std::string path;  // the program file; empty if Windows won't say (protected processes)
 };
 
 struct ProcessList {
@@ -31,7 +32,9 @@ struct ProcessList {
     unsigned logical_cpus;
 };
 
-enum class SignatureStatus { pending, signed_file, unsigned_file, unavailable };
+// store_app: a Microsoft Store app. Its package is signed and checked by Windows at install; the
+// .exe inside carries no signature of its own.
+enum class SignatureStatus { pending, signed_file, unsigned_file, store_app, unavailable };
 
 struct ProcessSignature {
     SignatureStatus status = SignatureStatus::unavailable;

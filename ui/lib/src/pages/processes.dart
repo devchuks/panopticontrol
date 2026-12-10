@@ -278,6 +278,8 @@ class _ProcessesPageState extends State<ProcessesPage> {
     return switch (s) {
       'signed' => Tag('Signed', color: p.successText, background: p.successBg),
       'unsigned' => Tag('Unsigned', color: p.warningText, background: p.warningBg),
+      // Signed as a whole package by the Store; the .exe itself carries no signature.
+      'store' => Tag('Store app', color: p.successText, background: p.successBg),
       'pending' => cellText(context, 'Checking…', color: p.textMuted),
       _ => cellText(context, 'Can\'t check', color: p.textMuted),
     };

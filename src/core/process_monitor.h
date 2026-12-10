@@ -20,6 +20,7 @@ struct ProcessRow : ProcessUsage {
     std::uint32_t parent = 0;
     std::size_t depth = 0;
     ProcessSignature signature;
+    std::string path;  // from the snapshot, so it's there before the signature check (icons)
 };
 
 struct ProcessMinute {

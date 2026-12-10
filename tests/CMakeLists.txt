@@ -34,6 +34,7 @@ add_executable(panopticontrol_tests
   test_mft_parser.cpp
   test_gpu_usage.cpp
   test_stop_signal.cpp
+  test_store_app.cpp
   test_protocol.cpp
   test_hub.cpp
   test_payloads.cpp

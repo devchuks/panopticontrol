@@ -81,9 +81,18 @@ class ServiceConnection extends ChangeNotifier {
       final removed = _wanted.difference(next).intersection(offeredTopics);
       final added = next.difference(_wanted).intersection(offeredTopics);
       if (removed.isNotEmpty) _transport.send(subscribeMessage('unsubscribe', removed));
-      if (added.isNotEmpty) _transport.send(subscribeMessage('subscribe', added));
+      if (added.isNotEmpty) {
+        _transport.send(subscribeMessage('subscribe', added));
+        _askForDataNow();
+      }
     }
     _wanted = next;
+  }
+
+  /// A newly opened page would otherwise wait for the service's next 5-second tick. The service
+  /// limits this to one extra reading a second. Fire and forget: the answer needs no handling.
+  void _askForDataNow() {
+    if (offeredMethods.contains('refresh')) _transport.send(requestMessage(_nextId++, 'refresh'));
   }
 
   bool offers(String topic) => !_greeted || offeredTopics.contains(topic);
@@ -148,7 +157,10 @@ class ServiceConnection extends ChangeNotifier {
         state = LinkState.connected;
         message = 'Connected';
         final topics = _wanted.intersection(offeredTopics);
-        if (topics.isNotEmpty) _transport.send(subscribeMessage('subscribe', topics));
+        if (topics.isNotEmpty) {
+          _transport.send(subscribeMessage('subscribe', topics));
+          _askForDataNow();
+        }
       case 'event':
         _onTopic(m['topic'] as String, (m['data'] as Map).cast<String, dynamic>());
       case 'response':
