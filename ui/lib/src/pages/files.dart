@@ -1,8 +1,6 @@
 // Search and Space (batch 3): both read the C: file list the service builds from the drive's
 // file table. The window only asks questions; the list itself stays in the service.
 
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../format.dart';
@@ -33,6 +31,13 @@ String _folderOf(String path) {
   if (cut <= 0) return path;
   return cut == 2 ? path.substring(0, 3) : path.substring(0, cut); // keep "C:\"
 }
+
+Widget _entryIcon(BuildContext context, bool folder) => Icon(
+      folder ? Icons.folder : Icons.insert_drive_file_outlined,
+      size: 16,
+      color: folder ? context.palette.warningText : context.palette.textMuted,
+      semanticLabel: folder ? 'Folder' : 'File',
+    );
 
 /// The file list's state, with Build / Cancel / Rebuild. Shown at the top of Search and Space.
 class IndexBar extends StatelessWidget {
@@ -136,14 +141,13 @@ class _SearchPageState extends State<SearchPage> {
   String _sort = 'name';
   bool _descending = false;
 
-  Timer? _debounce;
   int _asked = 0; // ignore answers to older questions
   List<Map> _items = [];
   int _total = 0;
   double? _tookMs;
   String? _error;
   bool _loading = false;
-  String? _lastState;
+  bool _submitted = false;
 
   static const _sizes = {0: 'Any size', 1 << 20: '> 1 MB', 100 << 20: '> 100 MB', 1 << 30: '> 1 GB'};
   static const _ages = {0: 'Any time', 1: 'Today', 7: '7 days', 30: '30 days', 365: 'This year'};
@@ -153,38 +157,42 @@ class _SearchPageState extends State<SearchPage> {
     super.initState();
     widget.service.loadIndexStatus();
     widget.service.addListener(_onService);
-    _lastState = widget.service.fileIndex?['state'] as String?;
-    if (_lastState == 'ready') _search();
   }
 
   @override
   void dispose() {
     widget.service.removeListener(_onService);
-    _debounce?.cancel();
     _text.dispose();
     _inside.dispose();
     _extension.dispose();
     super.dispose();
   }
 
-  // Run the search again when a build finishes.
   void _onService() {
-    final state = widget.service.fileIndex?['state'] as String?;
-    if (state != _lastState) {
-      _lastState = state;
-      if (state == 'ready') _search();
-    }
+    if (_submitted && widget.service.fileIndex?['state'] != 'ready') setState(_clearResults);
   }
 
-  void _changed() {
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 150), _search);
+  void _clearResults() {
+    ++_asked;
+    _submitted = false;
+    _loading = false;
+    _items = [];
+    _total = 0;
+    _tookMs = null;
+    _error = null;
   }
+
+  bool get _hasFilters => _text.text.trim().isNotEmpty || _inside.text.trim().isNotEmpty ||
+      _extension.text.trim().isNotEmpty || _kind != 'both' || _minSize > 0 || _days > 0;
 
   Future<void> _search({bool more = false}) async {
-    if (widget.service.fileIndex?['state'] != 'ready') return;
+    if (widget.service.fileIndex?['state'] != 'ready' || !_hasFilters || (more && _loading)) return;
     final id = ++_asked;
-    setState(() => _loading = true);
+    setState(() {
+      _submitted = true;
+      _loading = true;
+      _error = null;
+    });
     final params = <String, Object?>{
       'text': _text.text.trim(),
       'kind': _kind,
@@ -227,7 +235,7 @@ class _SearchPageState extends State<SearchPage> {
         _descending = column != 'name'; // biggest / newest first
       }
     });
-    _search();
+    if (_submitted) _search();
   }
 
   @override
@@ -236,6 +244,13 @@ class _SearchPageState extends State<SearchPage> {
     final ready = widget.service.fileIndex?['state'] == 'ready';
     const flex = [6, 7, 2, 3];
     bool? sorted(String c) => _sort == c ? _descending : null;
+    Widget field(TextEditingController controller, String hint, {IconData? icon}) => FieldBox(
+          controller: controller,
+          hint: hint,
+          icon: icon,
+          onChanged: (_) => setState(_clearResults),
+          onSubmitted: (_) => _search(),
+        );
 
     return Padding(
       padding: _pagePadding,
@@ -245,31 +260,48 @@ class _SearchPageState extends State<SearchPage> {
         Row(children: [
           Expanded(
             flex: 3,
-            child: FieldBox(controller: _text, hint: 'Search file and folder names', icon: Icons.search, onChanged: (_) => _changed()),
+            child: field(_text, 'Search file and folder names', icon: Icons.search),
           ),
           const SizedBox(width: 8),
           Expanded(
             flex: 2,
-            child: FieldBox(controller: _inside, hint: r'Inside folder, e.g. C:\Users', icon: Icons.folder_outlined, onChanged: (_) => _changed()),
+            child: field(_inside, r'Inside folder, e.g. C:\Users', icon: Icons.folder_outlined),
           ),
           const SizedBox(width: 8),
-          SizedBox(width: 110, child: FieldBox(controller: _extension, hint: 'Type, e.g. pdf', onChanged: (_) => _changed())),
+          SizedBox(width: 110, child: field(_extension, 'Type, e.g. pdf')),
+          const SizedBox(width: 8),
+          SizedBox(
+            height: 30,
+            child: FilledButton(
+              onPressed: ready && _hasFilters && !_loading ? _search : null,
+              style: FilledButton.styleFrom(
+                backgroundColor: p.accentBg,
+                foregroundColor: p.accentText,
+                side: BorderSide(color: p.accent),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(p.radius)),
+                textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              child: const Text('Search'),
+            ),
+          ),
         ]),
         const SizedBox(height: 8),
         Wrap(spacing: 6, runSpacing: 6, children: [
           for (final k in const {'both': 'Files and folders', 'files': 'Files', 'folders': 'Folders'}.entries)
-            ChipButton(label: k.value, selected: _kind == k.key, onTap: () => setState(() { _kind = k.key; _search(); })),
+            ChipButton(label: k.value, selected: _kind == k.key, onTap: () => setState(() { _kind = k.key; _clearResults(); })),
           const SizedBox(width: 8),
           for (final s in _sizes.entries)
-            ChipButton(label: s.value, selected: _minSize == s.key, onTap: () => setState(() { _minSize = s.key; _search(); })),
+            ChipButton(label: s.value, selected: _minSize == s.key, onTap: () => setState(() { _minSize = s.key; _clearResults(); })),
           const SizedBox(width: 8),
           for (final a in _ages.entries)
-            ChipButton(label: a.value, selected: _days == a.key, onTap: () => setState(() { _days = a.key; _search(); })),
+            ChipButton(label: a.value, selected: _days == a.key, onTap: () => setState(() { _days = a.key; _clearResults(); })),
         ]),
         const SizedBox(height: 8),
         Text(
           !ready
               ? 'Search works once the file list is built.'
+              : !_submitted ? 'Enter a name or choose a filter, then select Search.'
+              : _loading && _items.isEmpty ? 'Searching…'
               : _error ?? '${_count(_total)} ${_total == 1 ? 'match' : 'matches'}'
                   '${_tookMs == null ? '' : ' · ${_tookMs!.toStringAsFixed(0)} ms'}'
                   '${_total > _items.length ? ' · showing ${_count(_items.length)}' : ''}',
@@ -298,7 +330,7 @@ class _SearchPageState extends State<SearchPage> {
               final dir = it['dir'] == true;
               return TableRowView(flex: flex, cells: [
                 Row(children: [
-                  Icon(dir ? Icons.folder_outlined : Icons.insert_drive_file_outlined, size: 15, color: p.textMuted),
+                  _entryIcon(context, dir),
                   const SizedBox(width: 6),
                   Expanded(child: cellText(context, it['name'] as String)),
                 ]),
@@ -324,15 +356,27 @@ class SpacePage extends StatefulWidget {
   State<SpacePage> createState() => _SpacePageState();
 }
 
+class _SpaceFolder {
+  _SpaceFolder(Json reply)
+      : header = reply['folder'] as Json,
+        children = List<Map>.from(reply['items'] as List);
+
+  final Json header;
+  final List<Map> children;
+  List<Map>? biggest;
+  List<Map>? types;
+}
+
 class _SpacePageState extends State<SpacePage> {
-  String _path = r'C:\';
-  Map? _folder;
-  List<Map> _items = [];
-  List<Map> _biggest = [];
-  List<Map> _types = [];
+  static const _root = 'C:\\';
+  static const _cacheLimit = 8;
+  final _recent = <String, _SpaceFolder>{};
+  final _summaryErrors = <String>{};
+  String _path = _root;
+  _SpaceFolder? _folder;
   String? _error;
   String? _lastState;
-  String? _lastBuilt;
+  Object? _lastBuilt;
   int _asked = 0;
 
   @override
@@ -352,39 +396,69 @@ class _SpacePageState extends State<SpacePage> {
   void _onService() {
     final ix = widget.service.fileIndex;
     final state = ix?['state'] as String?;
-    final built = '${ix?['finished_at']}';
+    final built = ix?['finished_at'];
     if (state != _lastState || built != _lastBuilt) {
       _lastState = state;
       _lastBuilt = built;
-      if (state == 'ready') _open(_path);
+      _recent.clear();
+      if (state == 'ready') {
+        _open(_path);
+      } else {
+        ++_asked;
+        setState(() {
+          _folder = null;
+          _error = null;
+        });
+      }
     }
   }
 
   Future<void> _open(String path) async {
     final id = ++_asked;
+    final cached = _recent.remove(path);
+    setState(() {
+      _path = path;
+      _folder = cached;
+      _error = null;
+      _summaryErrors.clear();
+    });
+
+    final _SpaceFolder folder;
     try {
-      final s = widget.service;
-      final results = await Future.wait([
-        s.request('folder', params: {'path': path}),
-        s.request('biggest', params: {'path': path, 'limit': 15}),
-        s.request('types', params: {'path': path}),
-      ]);
-      if (!mounted || id != _asked) return;
-      setState(() {
-        _path = path;
-        _folder = results[0]['folder'] as Map;
-        _items = List<Map>.from(results[0]['items'] as List);
-        _biggest = List<Map>.from(results[1]['items'] as List);
-        _types = List<Map>.from(results[2]['categories'] as List);
-        _error = null;
-      });
+      folder = cached ?? _SpaceFolder(await widget.service.request('folder', params: {'path': path}));
     } catch (e) {
       if (!mounted || id != _asked) return;
-      if (path != r'C:\') {
-        _open(r'C:\'); // the folder may be gone after a rebuild
+      if (path != _root) {
+        _open(_root); // the folder may be gone after a rebuild
         return;
       }
       setState(() => _error = e is StateError ? e.message : 'The service did not answer.');
+      return;
+    }
+    if (!mounted || id != _asked) return;
+    _recent[path] = folder;
+    if (_recent.length > _cacheLimit) _recent.remove(_recent.keys.first);
+    if (cached == null) setState(() => _folder = folder);
+
+    // Only send one slow summary at a time. A new folder can skip the second
+    // request instead of leaving both requests queued on the pipe.
+    if (folder.biggest == null) {
+      await _loadSummary(id, 'biggest', {'path': path, 'limit': 15}, 'items', (items) => folder.biggest = items);
+    }
+    if (!mounted || id != _asked) return;
+    if (folder.types == null) {
+      await _loadSummary(id, 'types', {'path': path}, 'categories', (types) => folder.types = types);
+    }
+  }
+
+  Future<void> _loadSummary(int id, String method, Json params, String key, void Function(List<Map>) save) async {
+    try {
+      final reply = await widget.service.request(method, params: params);
+      if (!mounted || id != _asked) return;
+      setState(() => save(List<Map>.from(reply[key] as List)));
+    } catch (_) {
+      if (!mounted || id != _asked) return;
+      setState(() => _summaryErrors.add(method));
     }
   }
 
@@ -416,7 +490,10 @@ class _SpacePageState extends State<SpacePage> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final ready = widget.service.fileIndex?['state'] == 'ready';
-    final folder = _folder;
+    final folder = _folder?.header;
+    final items = _folder?.children ?? const [];
+    final typeRows = _folder?.types;
+    final biggestRows = _folder?.biggest;
     final total = ((folder?['allocated'] as num?) ?? 0).toDouble();
     const flex = [7, 5, 2, 2, 2];
 
@@ -436,13 +513,13 @@ class _SpacePageState extends State<SpacePage> {
           TableColumn('Size', flex[3]),
           TableColumn('Files', flex[4]),
         ]),
-        for (final it in _items)
+        for (final it in items)
           TableRowView(
             flex: flex,
             onTap: it['dir'] == true ? () => _open(_join(_path, it['name'] as String)) : null,
             cells: [
               Row(children: [
-                Icon(it['dir'] == true ? Icons.folder_outlined : Icons.insert_drive_file_outlined, size: 15, color: p.textMuted),
+                _entryIcon(context, it['dir'] == true),
                 const SizedBox(width: 6),
                 Expanded(child: cellText(context, it['name'] as String)),
               ]),
@@ -455,16 +532,20 @@ class _SpacePageState extends State<SpacePage> {
               cellText(context, it['dir'] == true ? _count((it['files'] as num?) ?? 0) : '', color: p.textSecondary),
             ],
           ),
-        if (_items.isEmpty) const EmptyRow('This folder is empty.'),
+        if (folder == null && _error == null) const EmptyRow('Loading folder…'),
+        if (folder != null && items.isEmpty) const EmptyRow('This folder is empty.'),
       ]),
     );
 
-    final maxType = _types.isEmpty ? 1.0 : ((_types.first['allocated'] as num).toDouble()).clamp(1, double.infinity);
+    final maxType = typeRows == null || typeRows.isEmpty
+        ? 1.0 : (typeRows.first['allocated'] as num).toDouble().clamp(1, double.infinity);
     final types = Panel(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const CardHeader('Space by type'),
         const SizedBox(height: 4),
-        for (final t in _types.take(10))
+        if (typeRows == null)
+          EmptyRow(_summaryErrors.contains('types') ? 'Could not load file types.' : 'Loading file types…'),
+        for (final t in (typeRows ?? const []).take(10))
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 3),
             child: Row(children: [
@@ -481,7 +562,7 @@ class _SpacePageState extends State<SpacePage> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const CardHeader('Biggest files here'),
         const SizedBox(height: 4),
-        for (final f in _biggest)
+        for (final f in biggestRows ?? const [])
           Tooltip(
             message: f['path'] as String,
             child: Padding(
@@ -492,7 +573,9 @@ class _SpacePageState extends State<SpacePage> {
               ]),
             ),
           ),
-        if (_biggest.isEmpty) const EmptyRow('No files.'),
+        if (biggestRows == null)
+          EmptyRow(_summaryErrors.contains('biggest') ? 'Could not load biggest files.' : 'Loading biggest files…')
+        else if (biggestRows.isEmpty) const EmptyRow('No files.'),
       ]),
     );
 
@@ -500,11 +583,12 @@ class _SpacePageState extends State<SpacePage> {
       IndexBar(service: widget.service),
       const SizedBox(height: 8),
       if (_error != null) Text(_error!, style: smallStyle(context, color: p.dangerText)),
-      if (ready && folder != null)
+      if (ready)
         Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Expanded(flex: 3, child: contents),
           const SizedBox(width: 8),
-          Expanded(flex: 2, child: Column(children: [types, const SizedBox(height: 8), biggest])),
+          Expanded(flex: 2, child: folder == null ? const SizedBox.shrink()
+              : Column(children: [types, const SizedBox(height: 8), biggest])),
         ]),
       const SizedBox(height: 10),
       const ComesIn(4, what: 'Space history: growth over time, top growing folders and biggest new files'),
