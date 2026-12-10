@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-  Removes every trace of Panopticontrol from this PC: the off switch.
+  Stops Panopticontrol and recycles its data: the off switch.
 
 .DESCRIPTION
   1. Stops any running Panopticontrol process.
   2. Stops and deletes the Panopticontrol Windows service, if one is installed (needs admin).
   3. Stops any event-tracing (ETW) sessions whose name starts with "Panopticontrol".
-  4. Deletes the data folder (%LOCALAPPDATA%\Panopticontrol): logs, temp files, history.
-  5. Checks that nothing is left and reports it.
+  4. Moves the data folder (%LOCALAPPDATA%\Panopticontrol) to the Recycle Bin.
+  5. Checks the app is stopped and reports the result.
 
   Asks before each step by default. -WhatIf shows what it would do without doing anything.
   -Confirm:$false runs without asking (for scripts and tests).
@@ -66,14 +66,44 @@ foreach ($line in $etwLines) {
 # ---- 4. Data folder
 if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; refusing to guess the data folder.' }
 $dataDir = Join-Path $env:LOCALAPPDATA 'Panopticontrol'
-# Safety: only ever delete a folder that is exactly <LOCALAPPDATA>\Panopticontrol.
+# Safety: only ever move a folder that is exactly <LOCALAPPDATA>\Panopticontrol.
 if ((Split-Path -Leaf $dataDir) -ne 'Panopticontrol' -or (Split-Path -Parent $dataDir) -ne $env:LOCALAPPDATA.TrimEnd('\')) {
-    throw "Unexpected data folder path '$dataDir'; refusing to delete."
+    throw "Unexpected data folder path '$dataDir'; refusing to move it."
 }
 if (-not $KeepData -and (Test-Path -LiteralPath $dataDir)) {
-    if ($PSCmdlet.ShouldProcess($dataDir, 'Delete folder and everything in it (permanent)')) {
-        Remove-Item -LiteralPath $dataDir -Recurse -Force
-        Write-Host "Deleted $dataDir"
+    if ($PSCmdlet.ShouldProcess($dataDir, 'Move data folder to the Recycle Bin')) {
+        try {
+            $directory = Get-Item -LiteralPath $dataDir -Force
+            if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Expected an ordinary Panopticontrol data directory.'
+            }
+
+            $shell = New-Object -ComObject Shell.Application
+            $recycleBin = $shell.NameSpace(10) # ssfBITBUCKET
+            if ($null -eq $recycleBin) { throw 'The Recycle Bin is unavailable.' }
+            $existingPaths = @($recycleBin.Items() | Where-Object Name -eq $directory.Name | ForEach-Object Path)
+
+            # Suppress progress and error dialogs. Keep warnings about permanent deletion enabled.
+            $recycleBin.MoveHere($directory.FullName, 0x4404) # FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING
+
+            # MoveHere has no return value and can complete asynchronously.
+            $recycled = $null
+            for ($attempt = 0; $attempt -lt 50; $attempt++) {
+                if (-not (Test-Path -LiteralPath $dataDir)) {
+                    $recycled = $recycleBin.Items() | Where-Object {
+                        $_.Name -eq $directory.Name -and
+                        $existingPaths -notcontains $_.Path -and
+                        $_.ExtendedProperty('System.Recycle.DeletedFrom') -eq $directory.Parent.FullName
+                    } | Select-Object -First 1
+                    if ($null -ne $recycled) { break }
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($null -eq $recycled) { throw 'Windows did not confirm a recoverable Recycle Bin entry.' }
+            Write-Host "Moved $dataDir to the Recycle Bin."
+        } catch {
+            $problems += "Could not recycle '$dataDir'. $($_.Exception.Message)"
+        }
     }
 }
 
@@ -92,5 +122,9 @@ if ($problems.Count -gt 0) {
     $problems | ForEach-Object { Write-Warning $_ }
     exit 1
 }
-Write-Host 'Panopticontrol: nothing left running or stored.'
+if ($KeepData) {
+    Write-Host 'Panopticontrol is stopped. Data cleanup skipped.'
+} else {
+    Write-Host 'Panopticontrol is stopped. Its data folder is clear.'
+}
 exit 0
