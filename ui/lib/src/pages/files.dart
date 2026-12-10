@@ -7,6 +7,7 @@ import '../format.dart';
 import '../service.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'space_history.dart';
 
 const _pagePadding = EdgeInsets.fromLTRB(14, 12, 14, 14);
 
@@ -77,16 +78,30 @@ class IndexBar extends StatelessWidget {
       ];
     } else if (state == 'ready') {
       final memory = ix?['memory_bytes'] as num?;
+      final live = ix?['live'] as Map?;
+      final liveText = live == null
+          ? ''
+          : live['active'] == true
+              ? ' · live updates on${(live['changes'] as num? ?? 0) > 0 ? ' (${_count(live['changes'] as num)} changes)' : ''}'
+              : ' · live updates off';
       line = [
         Icon(Icons.check_circle_outline, size: 16, color: p.success),
         const SizedBox(width: 6),
         Expanded(
           child: Text(
             '${_count((ix?['files'] as num?) ?? 0)} files on C: · built ${_date(ix?['finished_at'] as num?)} '
-            'in ${((ix?['seconds'] as num?) ?? 0).toStringAsFixed(1)} s · ${formatBytes(memory)} of memory',
+            'in ${((ix?['seconds'] as num?) ?? 0).toStringAsFixed(1)} s · ${formatBytes(memory)} of memory$liveText',
             style: bodyStyle(context),
           ),
         ),
+        if (live?['error'] != null)
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Tooltip(
+              message: live!['error'] as String,
+              child: Icon(Icons.info_outline, size: 16, color: p.warningText),
+            ),
+          ),
         button('Rebuild', 'index_start'),
       ];
     } else {
@@ -148,6 +163,8 @@ class _SearchPageState extends State<SearchPage> {
   String? _error;
   bool _loading = false;
   bool _submitted = false;
+  List<Map> _saved = []; // saved searches (batch 4)
+  String? _savedName; // the saved search last loaded, until a filter changes
 
   static const _sizes = {0: 'Any size', 1 << 20: '> 1 MB', 100 << 20: '> 100 MB', 1 << 30: '> 1 GB'};
   static const _ages = {0: 'Any time', 1: 'Today', 7: '7 days', 30: '30 days', 365: 'This year'};
@@ -157,6 +174,62 @@ class _SearchPageState extends State<SearchPage> {
     super.initState();
     widget.service.loadIndexStatus();
     widget.service.addListener(_onService);
+    _loadSaved();
+  }
+
+  bool get _canSave => widget.service.offeredMethods.contains('search_save');
+
+  Future<void> _loadSaved() async {
+    if (!widget.service.offeredMethods.contains('saved_searches')) return;
+    try {
+      final r = await widget.service.request('saved_searches');
+      if (mounted) setState(() => _saved = List<Map>.from(r['items'] as List));
+    } catch (_) {}
+  }
+
+  Json _currentQuery() => {
+        'text': _text.text.trim(),
+        'inside': _inside.text.trim(),
+        'extension': _extension.text.trim(),
+        'kind': _kind,
+        'min_size': _minSize,
+        'days': _days,
+      };
+
+  void _useSaved(Map s) {
+    final q = (s['query'] as Map?) ?? const {};
+    setState(() {
+      _text.text = (q['text'] as String?) ?? '';
+      _inside.text = (q['inside'] as String?) ?? '';
+      _extension.text = (q['extension'] as String?) ?? '';
+      _kind = (q['kind'] as String?) ?? 'both';
+      _minSize = (q['min_size'] as num?)?.toInt() ?? 0;
+      _days = (q['days'] as num?)?.toInt() ?? 0;
+      _clearResults();
+      _savedName = s['name'] as String;
+    });
+    _search();
+  }
+
+  Future<void> _saveCurrent() async {
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (context) => _NameDialog(initial: _text.text.trim()),
+    );
+    if (chosen == null || chosen.trim().isEmpty) return;
+    try {
+      await widget.service.request('search_save', params: {'name': chosen.trim(), 'query': _currentQuery()});
+      _savedName = chosen.trim();
+      await _loadSaved();
+    } catch (_) {}
+  }
+
+  Future<void> _deleteSaved(String name) async {
+    try {
+      await widget.service.request('search_delete', params: {'name': name});
+      _savedName = null;
+      await _loadSaved();
+    } catch (_) {}
   }
 
   @override
@@ -174,6 +247,7 @@ class _SearchPageState extends State<SearchPage> {
 
   void _clearResults() {
     ++_asked;
+    _savedName = null;
     _submitted = false;
     _loading = false;
     _items = [];
@@ -296,6 +370,19 @@ class _SearchPageState extends State<SearchPage> {
           for (final a in _ages.entries)
             ChipButton(label: a.value, selected: _days == a.key, onTap: () => setState(() { _days = a.key; _clearResults(); })),
         ]),
+        if (_canSave) ...[
+          const SizedBox(height: 6),
+          Wrap(spacing: 6, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            Text('Saved:', style: smallStyle(context)),
+            for (final s in _saved)
+              ChipButton(label: s['name'] as String, selected: _savedName == s['name'], onTap: () => _useSaved(s)),
+            if (_savedName != null)
+              ChipButton(label: 'Delete "$_savedName"', selected: false, onTap: () => _deleteSaved(_savedName!))
+            else if (_hasFilters)
+              ChipButton(label: 'Save this search', selected: false, onTap: _saveCurrent),
+            if (_saved.isEmpty && !_hasFilters) Text('none yet', style: smallStyle(context, color: p.textMuted)),
+          ]),
+        ],
         const SizedBox(height: 8),
         Text(
           !ready
@@ -591,7 +678,46 @@ class _SpacePageState extends State<SpacePage> {
               : Column(children: [types, const SizedBox(height: 8), biggest])),
         ]),
       const SizedBox(height: 10),
-      const ComesIn(4, what: 'Space history: growth over time, top growing folders and biggest new files'),
+      if (ready && SpaceHistorySection.offered(widget.service))
+        SpaceHistorySection(service: widget.service, path: _path, onOpen: _open)
+      else if (!SpaceHistorySection.offered(widget.service))
+        const ComesIn(4, what: 'Space history: growth over time, top growing folders and biggest new files'),
     ]);
   }
+}
+
+/// Asks for a saved search's name. Owns its text controller, so it is disposed only after the
+/// dialog has finished closing.
+class _NameDialog extends StatefulWidget {
+  const _NameDialog({required this.initial});
+  final String initial;
+
+  @override
+  State<_NameDialog> createState() => _NameDialogState();
+}
+
+class _NameDialogState extends State<_NameDialog> {
+  late final _name = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('Save this search'),
+        content: TextField(
+          controller: _name,
+          autofocus: true,
+          maxLength: 100,
+          decoration: const InputDecoration(hintText: 'Name'),
+          onSubmitted: (v) => Navigator.pop(context, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, _name.text), child: const Text('Save')),
+        ],
+      );
 }
