@@ -72,6 +72,9 @@ TEST(NvmeHardware, DecodesProtocolCountersWithoutWrapping) {
     page[48] = 2;
     page[144] = 7;
     ASSERT_FALSE(decode_nvme_health(std::span(page).first(511)));
+    std::array<std::uint8_t, 512> empty{};
+    empty[3] = 0;  // an all-zero page would otherwise read as "0% spare"
+    EXPECT_FALSE(decode_nvme_health(empty));
     auto health = decode_nvme_health(page);
     ASSERT_TRUE(health);
     ASSERT_TRUE(health->temperature_c);

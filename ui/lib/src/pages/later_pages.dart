@@ -1,6 +1,6 @@
-// Pages drawn in the mock-up whose data comes in later batches: Hardware, Network,
-// Timeline, Ask AI. Each keeps the mock-up's layout now, with "—" and the batch that fills it.
-// Network already shows live download/upload from batch 1; Hardware shows the CPU and GPU names.
+// Pages drawn in the mock-up whose data comes in later batches: Network, Timeline, Ask AI.
+// Each keeps the mock-up's layout now, with "—" and the batch that fills it.
+// Network already shows live download/upload from batch 1. Hardware has its own file (batch 6).
 
 import 'package:flutter/material.dart';
 
@@ -10,108 +10,6 @@ import '../theme.dart';
 import '../widgets.dart';
 
 const _pagePadding = EdgeInsets.fromLTRB(14, 12, 14, 14);
-
-class HardwarePage extends StatefulWidget {
-  const HardwarePage({super.key, required this.service});
-  final ServiceConnection service;
-
-  @override
-  State<HardwarePage> createState() => _HardwarePageState();
-}
-
-class _HardwarePageState extends State<HardwarePage> {
-  @override
-  void initState() {
-    super.initState();
-    widget.service.loadSystemInfo(); // only for the CPU and GPU names in the card headers
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final info = widget.service.systemInfo;
-    final cpuName = (info?['cpu'] as String?)?.trim();
-    // Live GPU readings (usage, VRAM) when the service sends them; otherwise just the names.
-    final live = ((widget.service.readings?['gpus'] as List?) ?? const []).cast<Map>();
-    final gpus = live.isNotEmpty
-        ? [for (final g in live) g['name'] as String]
-        : List<String>.from(info?['graphics'] as List? ?? const []);
-    const cores = 8; // per-core temperature bars as in the mock-up; the real count comes with the sensors
-    final p = context.palette;
-
-    Widget sensorCard(String label, {Widget? extra}) => Panel(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            CardHeader(label, trailing: 'max today — °C'),
-            const SizedBox(height: 2),
-            const NotYet(suffix: '°C'),
-            const SizedBox(height: 4),
-            const EmptyChart(height: 44, text: 'Temperature history comes in batch 6'),
-            if (extra != null) ...[const SizedBox(height: 8), extra],
-          ]),
-        );
-
-    final coreBars = Row(children: [
-      for (var i = 0; i < cores; i++) ...[
-        if (i > 0) const SizedBox(width: 4),
-        Expanded(
-          child: Column(children: [
-            Container(height: 34, decoration: BoxDecoration(color: p.neutral, borderRadius: BorderRadius.circular(3))),
-            Text('—', style: TextStyle(fontSize: 11, color: p.textMuted)),
-          ]),
-        ),
-      ],
-    ]);
-
-    Widget gpuExtra(int i) {
-      final g = i < live.length ? live[i] : null;
-      final used = g?['dedicated_used'] as num?;
-      final total = g?['dedicated_total'] as num?;
-      final vram = used == null || total == null || total == 0 ? '—' : '${formatBytes(used)} / ${formatBytes(total)}';
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if (g != null) ...[
-          Sparkline(widget.service.gpus[g['name']]?.values ?? const [], maxValue: 100),
-          const SizedBox(height: 4),
-        ],
-        Text('Usage ${g?['usage_percent'] == null ? '—' : formatPercent(g!['usage_percent'] as num)} · VRAM $vram · Clock — · Driver —',
-            style: smallStyle(context)),
-      ]);
-    }
-
-    return ListView(padding: _pagePadding, children: [
-      CardRow([
-        sensorCard('CPU · ${cpuName == null || cpuName.isEmpty ? 'processor' : cpuName}', extra: coreBars),
-      ]),
-      const SizedBox(height: 8),
-      CardRow([
-        if (gpus.isEmpty) sensorCard('GPU · graphics', extra: gpuExtra(0)),
-        for (final (i, name) in gpus.indexed) sensorCard('GPU · $name', extra: gpuExtra(i)),
-      ]),
-      const SizedBox(height: 8),
-      const CardRow([
-        _SmallCard('Fans', 'Fan speeds (if this laptop reports them)'),
-        _SmallCard('SSD health', 'Wear, temperature and data written'),
-        _SmallCard('Throttling', 'Whether heat or power slowed the CPU'),
-      ]),
-      const SizedBox(height: 10),
-      const ComesIn(6, what: 'Temperatures, fans, SSD health and throttling (through the LibreHardwareMonitor helper)'),
-    ]);
-  }
-}
-
-class _SmallCard extends StatelessWidget {
-  const _SmallCard(this.label, this.what);
-  final String label;
-  final String what;
-
-  @override
-  Widget build(BuildContext context) => Panel(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          LabelText(label),
-          const SizedBox(height: 2),
-          const NotYet(),
-          Text(what, style: smallStyle(context, color: context.palette.textMuted)),
-        ]),
-      );
-}
 
 class NetworkPage extends StatelessWidget {
   const NetworkPage({super.key, required this.service});

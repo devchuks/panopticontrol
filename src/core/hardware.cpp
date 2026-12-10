@@ -73,11 +73,14 @@ std::optional<NvmeHealth> decode_nvme_health(std::span<const std::uint8_t> log_p
     if (log_page.size() < 512) {
         return std::nullopt;
     }
+    // A working drive always reports a composite temperature in kelvin. Zero means Windows
+    // handed back an empty page (seen live on one drive), so every other field is meaningless too.
     const unsigned kelvin = log_page[1] + 256u * log_page[2];
-    NvmeHealth health{};
-    if (kelvin != 0) {
-        health.temperature_c = static_cast<double>(kelvin) - 273.15;
+    if (kelvin == 0) {
+        return std::nullopt;
     }
+    NvmeHealth health{};
+    health.temperature_c = static_cast<double>(kelvin) - 273.15;
     if (log_page[3] <= 100) {
         health.available_spare_percent = log_page[3];
     }

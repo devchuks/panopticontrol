@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'format.dart';
 import 'pages/files.dart';
+import 'pages/hardware.dart';
 import 'pages/later_pages.dart';
 import 'pages/overview.dart';
 import 'pages/processes.dart';
@@ -33,7 +34,8 @@ final pages = <PageInfo>[
       topics: {'readings'}, builder: (s) => OverviewPage(service: s)),
   PageInfo('Monitor', 'Processes', Icons.list_alt_outlined,
       topics: {'processes'}, builder: (s) => ProcessesPage(service: s)),
-  PageInfo('Monitor', 'Hardware', Icons.thermostat_outlined, topics: {'readings'}, builder: (s) => HardwarePage(service: s)),
+  PageInfo('Monitor', 'Hardware', Icons.thermostat_outlined,
+      topics: {'readings', 'hardware'}, builder: (s) => HardwarePage(service: s)),
   PageInfo('Monitor', 'Network', Icons.wifi, topics: {'readings'}, builder: (s) => NetworkPage(service: s)),
   PageInfo('Storage', 'Space', Icons.storage_outlined, topics: {'index'}, builder: (s) => SpacePage(service: s)),
   PageInfo('Storage', 'Search', Icons.search, topics: {'index'}, builder: (s) => SearchPage(service: s)),

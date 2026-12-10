@@ -47,6 +47,7 @@ class ServiceConnection extends ChangeNotifier {
   Json? status;
   Json? systemInfo;
   Json? fileIndex; // the C: file list's state (batch 3): empty, scanning, ready, failed, cancelled
+  Json? hardware; // batch 6: battery, SSD health, power plan and the sensor helper's readings
   int? windowMemoryBytes;
 
   // Sparklines: one point per readings event (every 5 s), 60 points = the last 5 minutes.
@@ -56,6 +57,9 @@ class ServiceConnection extends ChangeNotifier {
   final download = History(historyPoints);
   final upload = History(historyPoints);
   final gpus = <String, History>{}; // by adapter name, busiest engine %
+  // Live temperatures by sensor ID: one point per hardware event (about 1 s while Hardware is
+  // open), so 60 points is the "1 min" chart. Longer ranges come from sensor_history.
+  final temperatures = <String, History>{};
 
   /// Asks the service to take readings now (the top bar's refresh button) and reloads system info.
   /// Older services without "refresh" just reload system info.
@@ -121,6 +125,16 @@ class ServiceConnection extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// The latest hardware snapshot, asked for when the Hardware page opens (then the "hardware"
+  /// topic keeps it current).
+  Future<void> loadHardware() async {
+    if (!offeredMethods.contains('hardware')) return;
+    try {
+      _onTopic('hardware', await request('hardware'));
+      notifyListeners();
+    } catch (_) {}
+  }
+
   /// Loads system info once per connection.
   Future<void> loadSystemInfo() async {
     if (systemInfo != null) return;
@@ -145,6 +159,7 @@ class ServiceConnection extends ChangeNotifier {
         message = retryIn == null ? reason : '$reason Retrying in ${_seconds(retryIn)}.';
         systemInfo = null;
         fileIndex = null;
+        hardware = null;
         for (final c in _pending.values) {
           c.completeError(StateError('Disconnected from the service.'));
         }
@@ -208,6 +223,15 @@ class ServiceConnection extends ChangeNotifier {
         processes = data;
       case 'index':
         fileIndex = data;
+      case 'hardware':
+        final sameSample = hardware?['sensors']?['sampled_at'] == data['sensors']?['sampled_at'];
+        hardware = data;
+        if (sameSample) break;
+        for (final r in ((data['sensors'] as Map?)?['readings'] as List?) ?? const []) {
+          if (r is Map && r['unit'] == 'celsius' && (r['value'] as num? ?? 0) > 0) {
+            temperatures.putIfAbsent(r['id'] as String, () => History(historyPoints)).add((r['value'] as num).toDouble());
+          }
+        }
       case 'status':
         status = data;
         windowMemoryBytes = _ownMemory();

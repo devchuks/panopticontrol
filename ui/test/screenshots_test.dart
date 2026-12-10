@@ -15,6 +15,7 @@ import 'package:panopticontrol_window/src/service.dart';
 import 'package:panopticontrol_window/src/theme.dart';
 
 import 'fake_transport.dart';
+import 'hardware_samples.dart';
 
 Future<void> _loadFont(String family, List<String> files) async {
   final loader = FontLoader(family);
@@ -44,7 +45,7 @@ void main() {
     for (final page in ['Overview', 'Processes', 'Hardware', 'Network', 'Space', 'Timeline', 'Ask AI', 'System info', 'Search', 'Settings'])
       (page, ThemeChoice.paper),
     for (final theme in [ThemeChoice.terminal, ThemeChoice.cockpit, ThemeChoice.mono])
-      for (final page in ['Overview', 'Processes', 'Settings']) (page, theme),
+      for (final page in ['Overview', 'Processes', 'Hardware', 'Settings']) (page, theme),
   ];
   for (final (page, theme) in shots) {
     testWidgets('screenshot $page (${theme.name})', (tester) async {
@@ -56,7 +57,8 @@ void main() {
       final key = GlobalKey();
       await tester.pumpWidget(
           RepaintBoundary(key: key, child: PanopticontrolApp(service: s, themes: ThemeController(theme))));
-      t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: const [
+      t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index', 'hardware'], methods: const [
+        'hardware', 'sensor_history', 'battery_history',
         'system_info', 'process_history', 'status', 'refresh', 'index_status', 'index_start', 'index_cancel',
         'search', 'folder', 'biggest', 'types']);
       for (var i = 0; i < 60; i++) {
@@ -111,6 +113,9 @@ void main() {
             if (dir) 'files': files,
           };
       final samples = <String, Map<String, Object?>>{
+        'hardware': sampleHardware(),
+        'sensor_history': sampleSensorHistory(),
+        'battery_history': sampleBatteryHistory(),
         'index_status': {'state': 'ready', 'elevated': true, 'files': 1284311, 'finished_at': 1765370000,
           'seconds': 9.6, 'memory_bytes': 74 << 20, 'records_done': 0, 'records_total': 0},
         'search': {'total': 412, 'took_ms': 38.0, 'items': [
@@ -161,6 +166,7 @@ void main() {
         final suffix = theme == ThemeChoice.paper ? '' : '_${theme.name}';
         File('${dir.path}/${page.replaceAll(' ', '_').toLowerCase()}$suffix.png').writeAsBytesSync(png!.buffer.asUint8List());
       });
+      await tester.pumpWidget(const SizedBox()); // stops page timers (Hardware reloads history each minute)
     }, skip: !enabled);
   }
 }

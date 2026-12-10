@@ -8,6 +8,7 @@ import 'package:panopticontrol_window/src/theme.dart';
 import 'package:panopticontrol_window/src/transport.dart';
 
 import 'fake_transport.dart';
+import 'hardware_samples.dart';
 
 Future<(FakeTransport, ServiceConnection)> pumpApp(WidgetTester tester) async {
   tester.view.physicalSize = const Size(1400, 900);
@@ -264,6 +265,86 @@ void main() {
       t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': <String, dynamic>{}});
     }
     await tester.pump();
+  });
+
+  testWidgets('hardware page shows sensors, history, SSD health, throttling, battery and power settings',
+      (tester) async {
+    final (t, s) = await pumpApp(tester);
+    t.connectAndWelcome(
+        topics: const ['readings', 'processes', 'status', 'hardware'],
+        methods: const ['system_info', 'process_history', 'status', 'hardware', 'battery_history', 'sensor_history']);
+    await tester.tap(find.text('Hardware'));
+    await tester.pump();
+    await tester.pump(); // the page asks for its data after the first frame
+    expect(t.ofType('subscribe').last['topics'], ['hardware']); // "readings" stays from Overview
+    t.event('readings', {
+      'gpus': [
+        {'name': 'Example NVIDIA GPU', 'usage_percent': 64.0, 'dedicated_used': 0, 'dedicated_total': 0},
+        {'name': 'Example AMD GPU', 'usage_percent': 2.0, 'dedicated_used': 0, 'dedicated_total': 0},
+      ],
+    });
+    expect(t.ofType('request').where((r) => r['method'] == 'sensor_history').map((r) => r['params']['range_seconds']),
+        contains(86400));
+    for (var round = 0; round < 3; round++) {
+      for (final r in t.ofType('request')) {
+        if (r['answered'] == true) continue;
+        final data = switch (r['method']) {
+          'hardware' => sampleHardware(),
+          'sensor_history' => sampleSensorHistory(range: r['params']['range_seconds'] as int),
+          'battery_history' => sampleBatteryHistory(),
+          _ => <String, dynamic>{},
+        };
+        r['answered'] = true;
+        t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': data});
+      }
+      await tester.pump();
+    }
+
+    expect(t.ofType('request').map((r) => r['method']), containsAll(['hardware', 'sensor_history', 'battery_history']));
+    expect(find.text('71 °C'), findsOneWidget); // NVIDIA core
+    expect(find.text('peak 24 h 79 °C'), findsOneWidget); // the spike survives in the minute's peak
+    expect(find.textContaining('GPU Hot Spot 79 °C'), findsOneWidget);
+    expect(find.textContaining('Clock 1410 MHz · Power 42.5 W'), findsOneWidget);
+    // The CPU's temperature and its 0 W package power are unreadable here, so both show "—".
+    expect(find.textContaining('needs a sensor driver'), findsOneWidget);
+    expect(find.textContaining('total 32% · Clock — · Power —'), findsOneWidget);
+    expect(find.text('Disk 0 · health unreadable'), findsOneWidget);
+    expect(find.textContaining('Disk 1 · 4% worn · 42 °C'), findsOneWidget);
+    expect(find.text('GPU slowed'), findsOneWidget);
+    expect(find.textContaining('heat limit in 3 min of the last 1 h'), findsOneWidget);
+    expect(find.text('76%'), findsOneWidget);
+    expect(find.textContaining('On battery · 19.2 W out'), findsOneWidget);
+    expect(find.text('wear 12%'), findsOneWidget);
+    expect(find.text('Balanced'), findsOneWidget);
+    expect(find.text('Conservation'), findsOneWidget);
+    expect(find.text('display only'), findsOneWidget);
+    expect(find.textContaining('No fan readings'), findsOneWidget);
+
+    // Live events feed the 1-minute chart; nothing else is asked for.
+    final before = t.ofType('request').length;
+    await tester.tap(find.text('1 min'));
+    await tester.pump();
+    for (var i = 0; i < 3; i++) {
+      final h = sampleHardware(cpuTemperature: true, throttled: false);
+      h['sensors']['sampled_at'] = sampleNow + i;
+      t.event('hardware', h, seq: i + 2);
+    }
+    await tester.pump();
+    expect(s.temperatures['/gpu-nvidia/0/temperature/0']?.values.length, 4);
+    expect(find.text('63 °C'), findsOneWidget); // a CPU temperature, when the sensor provides one
+    expect(find.text('None now'), findsOneWidget);
+    expect(t.ofType('request').where((r) => r['method'] == 'sensor_history').length,
+        t.ofType('request').take(before).where((r) => r['method'] == 'sensor_history').length + 1); // 24 h peaks only
+    for (var round = 0; round < 3; round++) {
+      for (final r in t.ofType('request').where((r) => r['answered'] != true).toList()) {
+        r['answered'] = true;
+        final data = r['method'] == 'battery_history' ? sampleBatteryHistory() : sampleSensorHistory(range: 86400);
+        t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': data});
+      }
+      await tester.pump();
+    }
+    expect(find.text('Live temperatures appear here'), findsNothing); // 4 live points are drawn
+    await tester.pumpWidget(const SizedBox()); // stops the page's 1-minute history timer
   });
 
   const indexMethods = ['system_info', 'process_history', 'status', 'refresh', 'index_status', 'index_start',
