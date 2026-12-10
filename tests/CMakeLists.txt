@@ -37,6 +37,7 @@ add_executable(panopticontrol_tests
   test_change_journal.cpp
   test_file_index_snapshot.cpp
   test_live_index.cpp
+  test_space_history.cpp
   test_file_index_api.cpp
   test_gpu_usage.cpp
   test_stop_signal.cpp
