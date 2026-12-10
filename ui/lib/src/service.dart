@@ -46,6 +46,7 @@ class ServiceConnection extends ChangeNotifier {
   Json? processes;
   Json? status;
   Json? systemInfo;
+  Json? fileIndex; // the C: file list's state (batch 3): empty, scanning, ready, failed, cancelled
   int? windowMemoryBytes;
 
   // Sparklines: one point per readings event (every 5 s), 60 points = the last 5 minutes.
@@ -97,16 +98,27 @@ class ServiceConnection extends ChangeNotifier {
 
   bool offers(String topic) => !_greeted || offeredTopics.contains(topic);
 
-  Future<Json> request(String method, {Duration timeout = const Duration(seconds: 10)}) {
+  Future<Json> request(String method,
+      {Map<String, Object?> params = const {}, Duration timeout = const Duration(seconds: 10)}) {
     if (!_greeted) return Future.error(StateError('Not connected to the service.'));
     final id = _nextId++;
     final completer = Completer<Json>();
     _pending[id] = completer;
-    _transport.send(requestMessage(id, method));
+    _transport.send(requestMessage(id, method, params));
     return completer.future.timeout(timeout, onTimeout: () {
       _pending.remove(id);
       throw TimeoutException('The service did not answer.');
     });
+  }
+
+  /// The file list's state, asked for when the Search or Space page opens (progress then
+  /// arrives on the "index" topic).
+  Future<void> loadIndexStatus() async {
+    if (!offeredMethods.contains('index_status')) return;
+    try {
+      fileIndex = await request('index_status');
+      notifyListeners();
+    } catch (_) {}
   }
 
   /// Loads system info once per connection.
@@ -132,6 +144,7 @@ class ServiceConnection extends ChangeNotifier {
         state = LinkState.disconnected;
         message = retryIn == null ? reason : '$reason Retrying in ${_seconds(retryIn)}.';
         systemInfo = null;
+        fileIndex = null;
         for (final c in _pending.values) {
           c.completeError(StateError('Disconnected from the service.'));
         }
@@ -192,6 +205,8 @@ class ServiceConnection extends ChangeNotifier {
         }
       case 'processes':
         processes = data;
+      case 'index':
+        fileIndex = data;
       case 'status':
         status = data;
         windowMemoryBytes = _ownMemory();

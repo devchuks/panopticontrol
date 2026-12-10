@@ -1,4 +1,4 @@
-// Pages drawn in the mock-up whose data comes in later batches: Hardware, Network, Space,
+// Pages drawn in the mock-up whose data comes in later batches: Hardware, Network,
 // Timeline, Ask AI. Each keeps the mock-up's layout now, with "—" and the batch that fills it.
 // Network already shows live download/upload from batch 1; Hardware shows the CPU and GPU names.
 
@@ -193,76 +193,6 @@ class NetworkPage extends StatelessWidget {
       ),
     ]);
   }
-}
-
-class SpacePage extends StatefulWidget {
-  const SpacePage({super.key});
-
-  @override
-  State<SpacePage> createState() => _SpacePageState();
-}
-
-class _SpacePageState extends State<SpacePage> {
-  String _window = 'Last 24 hours';
-  static const _windows = {
-    'Last hour': 'Last 60 min, 5-min steps',
-    'Last 24 hours': 'Last 24 hours, hourly',
-    'Last 7 days': 'Last 7 days, daily',
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    Widget stat(String label) => Panel(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            LabelText(label),
-            const NotYet(),
-          ]),
-        );
-    return ListView(padding: _pagePadding, children: [
-      Row(children: [
-        for (final w in _windows.keys) ...[
-          ChipButton(label: w, selected: w == _window, onTap: () => setState(() => _window = w)),
-          const SizedBox(width: 6),
-        ],
-      ]),
-      const SizedBox(height: 10),
-      CardRow([stat('Drive grew'), stat('New files'), stat('Freed')]),
-      const SizedBox(height: 8),
-      Panel(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          CardHeader('Growth', trailing: _windows[_window]),
-          const SizedBox(height: 6),
-          const EmptyChart(height: 70, text: 'Disk growth history comes in batch 4'),
-          const SizedBox(height: 6),
-          Text('—', style: smallStyle(context)),
-        ]),
-      ),
-      const SizedBox(height: 8),
-      const CardRow([
-        Panel(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            _Label('Top growing folders'),
-            EmptyRow('Comes in batch 4.'),
-          ]),
-        ),
-        Panel(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            _Label('Biggest new files'),
-            EmptyRow('Comes in batch 4 (the file index is batch 3).'),
-          ]),
-        ),
-      ]),
-    ]);
-  }
-}
-
-class _Label extends StatelessWidget {
-  const _Label(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(bottom: 2), child: LabelText(text));
 }
 
 class TimelinePage extends StatefulWidget {

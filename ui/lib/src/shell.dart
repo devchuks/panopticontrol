@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'format.dart';
+import 'pages/files.dart';
 import 'pages/later_pages.dart';
 import 'pages/overview.dart';
 import 'pages/processes.dart';
@@ -34,10 +35,8 @@ final pages = <PageInfo>[
       topics: {'processes'}, builder: (s) => ProcessesPage(service: s)),
   PageInfo('Monitor', 'Hardware', Icons.thermostat_outlined, topics: {'readings'}, builder: (s) => HardwarePage(service: s)),
   PageInfo('Monitor', 'Network', Icons.wifi, topics: {'readings'}, builder: (s) => NetworkPage(service: s)),
-  PageInfo('Storage', 'Space', Icons.storage_outlined, builder: (_) => const SpacePage()),
-  const PageInfo('Storage', 'Search', Icons.search, batch: 3,
-      what: 'Find any file by name in under a second, with size, date, type and folder filters, '
-          'and a folder size tree.'),
+  PageInfo('Storage', 'Space', Icons.storage_outlined, topics: {'index'}, builder: (s) => SpacePage(service: s)),
+  PageInfo('Storage', 'Search', Icons.search, topics: {'index'}, builder: (s) => SearchPage(service: s)),
   const PageInfo('Storage', 'Cleanup', Icons.cleaning_services_outlined, batch: 9,
       what: 'Safe-to-free space: temp files, old installers, duplicates. Everything goes to the Recycle Bin.'),
   PageInfo('System', 'Timeline', Icons.timeline, builder: (_) => const TimelinePage()),

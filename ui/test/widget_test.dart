@@ -179,12 +179,12 @@ void main() {
   testWidgets('later pages are placeholders and Ctrl+number switches pages', (tester) async {
     final (t, _) = await pumpApp(tester);
     t.connectAndWelcome();
-    await tester.tap(find.text('Search').first);
+    await tester.tap(find.text('Cleanup').first);
     await tester.pump();
-    expect(find.text('Search comes in batch 3.'), findsOneWidget);
+    expect(find.text('Cleanup comes in batch 9.'), findsOneWidget);
     await tester.tap(find.text('Space'));
     await tester.pump();
-    expect(find.text('Drive grew'), findsOneWidget); // mock-up layout, values to come
+    expect(find.textContaining('too old to build the file list'), findsOneWidget); // this fake service has no index
 
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
@@ -264,5 +264,102 @@ void main() {
       t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': <String, dynamic>{}});
     }
     await tester.pump();
+  });
+
+  const indexMethods = ['system_info', 'process_history', 'status', 'refresh', 'index_status', 'index_start',
+      'index_cancel', 'search', 'folder', 'biggest', 'types'];
+  Map<String, dynamic> item(String name, String path, int size, {bool dir = false}) =>
+      {'name': name, 'path': path, 'dir': dir, 'size': size, 'allocated': size, 'modified': 1700000000, if (dir) 'files': 3};
+
+  void answer(FakeTransport t, String method, Map<String, dynamic> data) {
+    for (final r in t.ofType('request').where((r) => r['method'] == method)) {
+      if (r['answered'] == true) continue;
+      r['answered'] = true;
+      t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': data});
+    }
+  }
+
+  testWidgets('search: build the file list, then type to search with filters', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: indexMethods);
+    await tester.tap(find.text('Search').first);
+    await tester.pump();
+    expect(t.ofType('subscribe').last['topics'], contains('index'));
+    answer(t, 'index_status', {'state': 'empty', 'elevated': true, 'records_done': 0, 'records_total': 0});
+    await tester.pump();
+    expect(find.text("The C: file list hasn't been built yet."), findsOneWidget);
+
+    await tester.tap(find.text('Build file list'));
+    await tester.pump();
+    expect(t.ofType('request').last['method'], 'index_start');
+    answer(t, 'index_start', {'started': true});
+    t.event('index', {'state': 'scanning', 'records_done': 500, 'records_total': 1000});
+    await tester.pump();
+    expect(find.textContaining('500 of 1,000 records'), findsOneWidget);
+
+    t.event('index', {'state': 'ready', 'files': 1234567, 'finished_at': 1700000000, 'seconds': 8.4, 'memory_bytes': 80 << 20}, seq: 2);
+    await tester.pump();
+    expect(find.textContaining('1,234,567 files on C:'), findsOneWidget);
+    var search = t.ofType('request').last;
+    expect(search['method'], 'search'); // a finished build shows everything straight away
+    answer(t, 'search', {'total': 0, 'items': [], 'took_ms': 3});
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField).first, 'holiday');
+    await tester.pump(const Duration(milliseconds: 200)); // typing pause
+    search = t.ofType('request').last;
+    expect(search['params']['text'], 'holiday');
+    answer(t, 'search', {
+      'total': 2,
+      'items': [item('holiday.mp4', r'C:\Users\me\holiday.mp4', 3 << 30), item('Holiday', r'C:\Users\Holiday', 1 << 20, dir: true)],
+      'took_ms': 12.0,
+    });
+    await tester.pump();
+    expect(find.text('holiday.mp4'), findsOneWidget);
+    expect(find.text(r'C:\Users\me'), findsOneWidget);
+    expect(find.text('3.0 GB'), findsOneWidget);
+    expect(find.textContaining('2 matches · 12 ms'), findsOneWidget);
+
+    await tester.tap(find.text('> 1 GB'));
+    await tester.pump();
+    expect(t.ofType('request').last['params']['min_size'], 1 << 30);
+    await tester.tap(find.text('Size'));
+    await tester.pump();
+    expect(t.ofType('request').last['params']['sort'], 'size');
+    expect(t.ofType('request').last['params']['descending'], true);
+    answer(t, 'search', {'total': 0, 'items': [], 'took_ms': 1});
+    await tester.pump();
+  });
+
+  testWidgets('space: folder sizes, drill down, biggest files and types', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: indexMethods);
+    await tester.tap(find.text('Space'));
+    await tester.pump();
+    answer(t, 'index_status', {'state': 'ready', 'files': 10, 'finished_at': 1700000000, 'seconds': 1.0, 'memory_bytes': 1000});
+    await tester.pump();
+    final folder = t.ofType('request').firstWhere((r) => r['method'] == 'folder');
+    expect(folder['params']['path'], r'C:\');
+    answer(t, 'folder', {
+      'folder': item('C:', r'C:\', 10 << 30, dir: true),
+      'parent': null,
+      'items': [item('Users', r'C:\Users', 8 << 30, dir: true), item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)],
+    });
+    answer(t, 'biggest', {'items': [item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)]});
+    answer(t, 'types', {'categories': [{'key': 'Video', 'size': 5 << 30, 'allocated': 5 << 30, 'files': 3}], 'extensions': []});
+    await tester.pump();
+    expect(find.text('Users'), findsOneWidget);
+    expect(find.text('8.0 GB'), findsNWidgets(2)); // on disk and size
+    expect(find.text('Video'), findsOneWidget);
+    expect(find.text('pagefile.sys'), findsNWidgets(2)); // in the folder and in Biggest files
+
+    await tester.tap(find.text('Users'));
+    await tester.pump();
+    expect(t.ofType('request').where((r) => r['method'] == 'folder').last['params']['path'], r'C:\Users');
+    answer(t, 'folder', {'folder': item('Users', r'C:\Users', 8 << 30, dir: true), 'parent': r'C:\', 'items': []});
+    answer(t, 'biggest', {'items': []});
+    answer(t, 'types', {'categories': [], 'extensions': []});
+    await tester.pump();
+    expect(find.text('This folder is empty.'), findsOneWidget);
   });
 }

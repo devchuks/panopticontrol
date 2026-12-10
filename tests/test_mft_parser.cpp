@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <deque>
 
 #include <array>
 #include <cstdint>
@@ -81,8 +82,11 @@ namespace {
 
 using pc::test::RecordBuilder;
 
+// The parsed names point into the record's bytes, so those must outlive the result: keep every
+// test record alive until the test program ends.
 pc::ParsedRecord parse_ok(const RecordBuilder& b) {
-    auto bytes = b.build();
+    static std::deque<std::vector<std::byte>> keep;
+    auto& bytes = keep.emplace_back(b.build());
     EXPECT_TRUE(pc::restore_mft_record(bytes));
     const auto plain = b.plain();
     EXPECT_TRUE(std::equal(bytes.begin() + 0x38, bytes.end(), plain.begin() + 0x38));  // all but the fixup array

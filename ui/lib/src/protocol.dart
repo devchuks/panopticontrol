@@ -50,5 +50,5 @@ String helloMessage() => jsonEncode({'type': 'hello', 'version': protocolVersion
 String subscribeMessage(String type, Iterable<String> topics) =>
     jsonEncode({'type': type, 'topics': topics.toList()});
 
-String requestMessage(int id, String method) =>
-    jsonEncode({'type': 'request', 'id': id, 'method': method, 'params': <String, Object?>{}});
+String requestMessage(int id, String method, [Map<String, Object?> params = const {}]) =>
+    jsonEncode({'type': 'request', 'id': id, 'method': method, 'params': params});
