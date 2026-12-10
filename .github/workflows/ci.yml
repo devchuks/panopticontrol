@@ -48,3 +48,35 @@ jobs:
 
       - name: Test
         run: ctest --preset ci
+
+  window:
+    name: window (Flutter)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+          cache: true
+
+      - name: Get packages
+        run: flutter pub get
+
+      # Infos are listed but don't fail the build (material.dart is deprecated in favour of the
+      # separate material_ui package; moving over is a later change). Warnings and errors fail.
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test
+        run: flutter test
+
+      - name: Build
+        run: flutter build windows --release
