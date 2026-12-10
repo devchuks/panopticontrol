@@ -7,7 +7,8 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'build\debug\panopticontrol-service.exe'
+# The release build (CI preset): the debug build is many times slower, so its timings mislead.
+$exe = Join-Path $root 'build\ci\panopticontrol-service.exe'
 $out = Join-Path $root 'build\index-check.txt'
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -17,7 +18,7 @@ if (-not $admin) {
     exit 1
 }
 if (-not (Test-Path $exe)) {
-    Write-Host "Not built yet: $exe. Run .\scripts\build.ps1 first."
+    Write-Host "Not built yet: $exe. Run .\scripts\build.ps1 -Preset ci first."
     exit 1
 }
 if (Get-Process panopticontrol-service -ErrorAction SilentlyContinue) {

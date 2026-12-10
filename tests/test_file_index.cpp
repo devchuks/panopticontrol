@@ -260,3 +260,34 @@ TEST(FileIndexBenchmark, DISABLED_OneMillionNames) {
     EXPECT_EQ(big.size(), 100u);
     EXPECT_FALSE(cats.empty());
 }
+
+// The drive changes between the counting pass and the build. A few more names than counted
+// must not make the list grow by half (seen on a real drive: +40 MB).
+TEST(FileIndexBuilder, NamesAddedAfterCountingFitInTheRoomLeft) {
+    pc::IndexSizes sizes;
+    sizes.slots = 200'000;
+    sizes.names = 100'000;
+    sizes.name_bytes = 100'000 * 10;
+    sizes.folders = 1;
+    pc::FileIndexBuilder builder("C:", 4096, sizes);
+    std::deque<std::u16string> names;
+    auto add = [&](std::uint64_t number, std::u16string name, bool dir) {
+        pc::ParsedRecord r;
+        r.in_use = r.has_standard_info = true;
+        r.is_directory = dir;
+        r.sequence = 1;
+        names.push_back(std::move(name));
+        r.names.push_back({{5, 1}, names.back(), pc::NameSpace::win32});
+        builder.add(number, r);
+    };
+    add(5, u".", true);
+    for (std::uint64_t i = 0; i < 100'500; ++i) {  // 500 more than counted
+        auto n = std::to_string(1'000'000'000 + i);  // 10 characters
+        add(16 + i, std::u16string(n.begin(), n.end()), false);
+    }
+    const auto index = builder.finish();
+    EXPECT_EQ(index.file_count(), 100'500u);
+    EXPECT_LT(index.memory_bytes(), pc::FileIndexBuilder::peak_bytes(sizes));
+    EXPECT_LT(index.memory_bytes(), 6'600'000u);  // exact room: 6.3 MB; growing by half: ~7.6 MB
+}
+

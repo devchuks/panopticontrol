@@ -132,10 +132,12 @@ FileIndexBuilder::FileIndexBuilder(std::string drive, std::uint32_t cluster_byte
     index_.records_.reserve(slots);
     state_.reserve(slots);
     sequence_.reserve(slots);
-    const auto names = static_cast<std::size_t>(expected.names + 2);
+    // The drive keeps changing between the counting pass and the build, so leave a little room:
+    // one name over an exact reservation would make the vector grow by half.
+    const auto names = static_cast<std::size_t>(expected.names + expected.names / 100 + 1024);
     index_.entries_.reserve(names);
     parent_seq_.reserve(names);
-    index_.names_.reserve(static_cast<std::size_t>(expected.name_bytes) + index_.drive_.size() + 16);
+    index_.names_.reserve(static_cast<std::size_t>(expected.name_bytes + expected.name_bytes / 100) + 65536);
 }
 
 FileIndexBuilder::FileIndexBuilder(std::string drive, std::uint32_t cluster_bytes, std::size_t expected_slots)
@@ -157,8 +159,10 @@ std::uint64_t FileIndexBuilder::peak_bytes(const IndexSizes& s) {
     // the names. While finishing, the parent sequences are freed before the children list
     // (4 bytes per name) and the folder table are made.
     const std::uint64_t per_slot = sizeof(FileIndex::Record) + 1 + 2;
-    const std::uint64_t base = s.slots * per_slot + s.names * sizeof(FileIndex::Entry) + s.name_bytes;
-    const std::uint64_t finishing = std::max<std::uint64_t>(s.names * 2, s.names * 4 + s.folders * (sizeof(FileIndex::Dir) + 4));
+    const std::uint64_t names = s.names + s.names / 100 + 1024;  // the builder's room for new files
+    const std::uint64_t base = s.slots * per_slot + names * sizeof(FileIndex::Entry) +
+                               s.name_bytes + s.name_bytes / 100 + 65536;
+    const std::uint64_t finishing = std::max<std::uint64_t>(names * 2, names * 4 + s.folders * (sizeof(FileIndex::Dir) + 4));
     return (base + finishing) * 105 / 100;  // 5% slack for heap overhead
 }
 
