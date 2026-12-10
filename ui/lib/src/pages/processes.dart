@@ -238,7 +238,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
     Widget item(String label, String value) => Padding(
           padding: const EdgeInsets.only(right: 24, bottom: 4),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-            Text(label, style: labelStyle(context)),
+            LabelText(label),
             SelectableText(value, style: bodyStyle(context)),
           ]),
         );

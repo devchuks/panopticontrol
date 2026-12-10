@@ -83,7 +83,7 @@ class _SmallCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Panel(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(label, style: labelStyle(context)),
+          LabelText(label),
           const SizedBox(height: 2),
           const NotYet(),
           Text(what, style: smallStyle(context, color: context.palette.textMuted)),
@@ -113,12 +113,12 @@ class NetworkPage extends StatelessWidget {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('Download', style: labelStyle(context)),
+                LabelText('Download'),
                 big(down),
               ]),
               const SizedBox(width: 14),
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('Upload', style: labelStyle(context)),
+                LabelText('Upload'),
                 big(up),
               ]),
             ]),
@@ -143,14 +143,14 @@ class NetworkPage extends StatelessWidget {
         ),
         Panel(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('This month', style: labelStyle(context)),
+            LabelText('This month'),
             const NotYet(suffix: 'of — GB'),
             const SizedBox(height: 6),
             UsageBar(fraction: 0, color: p.warning),
             const SizedBox(height: 6),
             const ComesIn(8, what: 'Monthly totals, your data cap and ping'),
             const SizedBox(height: 8),
-            Text('Ping', style: labelStyle(context)),
+            LabelText('Ping'),
             Text('Router — · Internet — · — loss', style: smallStyle(context)),
           ]),
         ),
@@ -192,7 +192,7 @@ class _SpacePageState extends State<SpacePage> {
   Widget build(BuildContext context) {
     Widget stat(String label) => Panel(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(label, style: labelStyle(context)),
+            LabelText(label),
             const NotYet(),
           ]),
         );
@@ -240,7 +240,7 @@ class _Label extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(bottom: 2), child: Text(text, style: labelStyle(context)));
+      Padding(padding: const EdgeInsets.only(bottom: 2), child: LabelText(text));
 }
 
 class TimelinePage extends StatefulWidget {
@@ -307,7 +307,7 @@ class AskAiPage extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 8),
             decoration: BoxDecoration(
               color: p.surface2,
-              borderRadius: BorderRadius.circular(radius),
+              borderRadius: BorderRadius.circular(context.palette.radius),
               border: Border.all(color: p.borderStrong, width: hairline),
             ),
             child: Text('Ask about your PC', style: TextStyle(fontSize: 12, color: p.textMuted)),
@@ -319,7 +319,7 @@ class AskAiPage extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(radius),
+            borderRadius: BorderRadius.circular(context.palette.radius),
             border: Border.all(color: p.borderStrong, width: hairline),
           ),
           child: Text('Ask', style: TextStyle(fontSize: 12, color: p.textMuted)),

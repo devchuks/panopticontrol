@@ -43,7 +43,7 @@ class _SystemInfoPageState extends State<SystemInfoPage> {
     List<String> list(String key) => List<String>.from(info[key] as List? ?? const []);
     Widget card(String label, List<String> values) => Panel(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(label, style: labelStyle(context)),
+            LabelText(label),
             const SizedBox(height: 4),
             if (values.isEmpty)
               Text('none reported', style: smallStyle(context, color: context.palette.textMuted))
@@ -57,14 +57,14 @@ class _SystemInfoPageState extends State<SystemInfoPage> {
         CardRow([
           Panel(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Processor', style: labelStyle(context)),
+              LabelText('Processor'),
               SelectableText(_orUnavailable(info['cpu']), style: bigStyle(context)),
               Text('${info['logical_cpus']} logical CPUs', style: smallStyle(context)),
             ]),
           ),
           Panel(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Usable memory', style: labelStyle(context)),
+              LabelText('Usable memory'),
               Text(mem == null ? '—' : formatBytes(mem['total'] as num), style: bigStyle(context)),
               Text('BIOS ${_orUnavailable(info['bios'])}', style: smallStyle(context)),
             ]),

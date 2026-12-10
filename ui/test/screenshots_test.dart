@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:panopticontrol_window/main.dart';
 import 'package:panopticontrol_window/src/service.dart';
+import 'package:panopticontrol_window/src/theme.dart';
 
 import 'fake_transport.dart';
 
@@ -31,19 +32,30 @@ void main() {
     if (!enabled) return;
     const fonts = r'C:\Windows\Fonts';
     await _loadFont('Segoe UI', ['$fonts\\segoeui.ttf', '$fonts\\seguisb.ttf', '$fonts\\segoeuib.ttf']);
+    await _loadFont('Inter', ['assets/fonts/Inter.ttf']);
+    await _loadFont('JetBrains Mono', ['assets/fonts/JetBrainsMono.ttf']);
+    await _loadFont('Space Grotesk', ['assets/fonts/SpaceGrotesk.ttf']);
     final flutterRoot = Platform.environment['FLUTTER_ROOT'] ?? '';
     await _loadFont('MaterialIcons', ['$flutterRoot\\bin\\cache\\artifacts\\material_fonts\\MaterialIcons-Regular.otf']);
   });
 
-  for (final page in ['Overview', 'Processes', 'Hardware', 'Network', 'Space', 'Timeline', 'Ask AI', 'System info', 'Search']) {
-    testWidgets('screenshot $page', (tester) async {
+  // Every page in Paper, plus the main pages in each other theme (file names get the theme).
+  final shots = [
+    for (final page in ['Overview', 'Processes', 'Hardware', 'Network', 'Space', 'Timeline', 'Ask AI', 'System info', 'Search', 'Settings'])
+      (page, ThemeChoice.paper),
+    for (final theme in [ThemeChoice.terminal, ThemeChoice.cockpit, ThemeChoice.mono])
+      for (final page in ['Overview', 'Processes', 'Settings']) (page, theme),
+  ];
+  for (final (page, theme) in shots) {
+    testWidgets('screenshot $page (${theme.name})', (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final t = FakeTransport();
       final s = ServiceConnection(t, ownMemory: () => 118 * 1024 * 1024);
       final key = GlobalKey();
-      await tester.pumpWidget(RepaintBoundary(key: key, child: PanopticontrolApp(service: s)));
+      await tester.pumpWidget(
+          RepaintBoundary(key: key, child: PanopticontrolApp(service: s, themes: ThemeController(theme))));
       t.connectAndWelcome();
       for (var i = 0; i < 60; i++) {
         t.event('readings', {
@@ -53,6 +65,10 @@ void main() {
           'receive_bytes_per_second': 900000.0 + 700000 * ((i * 37) % 11) / 11,
           'send_bytes_per_second': 120000.0 + 60000 * ((i * 13) % 7) / 7,
           'adapters': [{'name': 'Wi-Fi'}],
+          'gpus': [
+            {'name': 'Example NVIDIA GPU', 'usage_percent': 20.0 + 15 * ((i * 7) % 5) / 5, 'dedicated_used': 0, 'dedicated_total': 0},
+            {'name': 'Example AMD GPU', 'usage_percent': 2.0, 'dedicated_used': 0, 'dedicated_total': 0},
+          ],
         }, seq: i + 1);
       }
       t.event('status', {'private_bytes': 6.2 * (1 << 20), 'cpu_percent': 0.12, 'uptime_seconds': 4000});
@@ -93,7 +109,8 @@ void main() {
         final image = await boundary.toImage();
         final png = await image.toByteData(format: ui.ImageByteFormat.png);
         final dir = Directory('build/screenshots')..createSync(recursive: true);
-        File('${dir.path}/${page.replaceAll(' ', '_').toLowerCase()}.png').writeAsBytesSync(png!.buffer.asUint8List());
+        final suffix = theme == ThemeChoice.paper ? '' : '_${theme.name}';
+        File('${dir.path}/${page.replaceAll(' ', '_').toLowerCase()}$suffix.png').writeAsBytesSync(png!.buffer.asUint8List());
       });
     }, skip: !enabled);
   }

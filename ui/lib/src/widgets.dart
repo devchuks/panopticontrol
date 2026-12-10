@@ -8,10 +8,28 @@ import 'theme.dart';
 /// Same-width digits, so numbers in columns and cards don't jump as they change.
 const tabular = [FontFeature.tabularFigures()];
 
-TextStyle labelStyle(BuildContext c) =>
-    TextStyle(fontSize: TextSizes.label, color: c.palette.textSecondary, fontFeatures: tabular);
+TextStyle labelStyle(BuildContext c) => TextStyle(
+    fontSize: TextSizes.label,
+    color: c.palette.textSecondary,
+    letterSpacing: c.palette.labelSpacing,
+    fontFeatures: tabular);
 TextStyle bigStyle(BuildContext c, {Color? color}) => TextStyle(
-    fontSize: TextSizes.big, fontWeight: FontWeight.w500, color: color ?? c.palette.text, fontFeatures: tabular);
+    fontSize: c.palette.bigSize,
+    fontWeight: c.palette.bigWeight,
+    color: color ?? c.palette.text,
+    fontFeatures: tabular);
+
+/// A card or field label. Some themes show labels in capitals.
+class LabelText extends StatelessWidget {
+  const LabelText(this.text, {super.key, this.maxLines, this.overflow});
+  final String text;
+  final int? maxLines;
+  final TextOverflow? overflow;
+
+  @override
+  Widget build(BuildContext context) => Text(context.palette.upperLabels ? text.toUpperCase() : text,
+      maxLines: maxLines, overflow: overflow, style: labelStyle(context));
+}
 TextStyle smallStyle(BuildContext c, {Color? color}) =>
     TextStyle(fontSize: TextSizes.small, color: color ?? c.palette.textSecondary, fontFeatures: tabular);
 TextStyle bodyStyle(BuildContext c) => TextStyle(fontSize: 13, color: c.palette.text);
@@ -27,7 +45,7 @@ class Panel extends StatelessWidget {
         padding: padding,
         decoration: BoxDecoration(
           color: context.palette.surface2,
-          borderRadius: BorderRadius.circular(radius),
+          borderRadius: BorderRadius.circular(context.palette.radius),
           border: Border.all(color: context.palette.border, width: hairline),
         ),
         child: child,
@@ -131,7 +149,7 @@ class MetricCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: labelStyle(context)),
+            LabelText(label, maxLines: 1, overflow: TextOverflow.ellipsis),
             const SizedBox(height: 2),
             valueWidget ??
                 Text(value, maxLines: 1, overflow: TextOverflow.ellipsis, style: bigStyle(context, color: valueColor)),
@@ -195,9 +213,9 @@ class ChipButton extends StatelessWidget {
     return Material(
       color: selected ? p.selected : Colors.transparent,
       shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radius), side: BorderSide(color: p.borderStrong, width: hairline)),
+          borderRadius: BorderRadius.circular(context.palette.radius), side: BorderSide(color: p.borderStrong, width: hairline)),
       child: InkWell(
-        borderRadius: BorderRadius.circular(radius),
+        borderRadius: BorderRadius.circular(context.palette.radius),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
@@ -220,7 +238,7 @@ class FieldBox extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.palette;
     OutlineInputBorder border(Color c) => OutlineInputBorder(
-        borderRadius: BorderRadius.circular(radius), borderSide: BorderSide(color: c, width: hairline));
+        borderRadius: BorderRadius.circular(context.palette.radius), borderSide: BorderSide(color: c, width: hairline));
     return SizedBox(
       height: 30,
       child: TextField(
@@ -343,7 +361,7 @@ class CardHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(children: [
         if (icon != null) ...[Icon(icon, size: 13, color: context.palette.textSecondary), const SizedBox(width: 4)],
-        Expanded(child: Text(label, overflow: TextOverflow.ellipsis, style: labelStyle(context))),
+        Expanded(child: LabelText(label, overflow: TextOverflow.ellipsis)),
         if (trailing != null) Text(trailing!, style: smallStyle(context, color: trailingColor)),
       ]);
 }

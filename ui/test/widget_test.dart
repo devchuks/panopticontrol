@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:panopticontrol_window/main.dart';
 import 'package:panopticontrol_window/src/service.dart';
+import 'package:panopticontrol_window/src/shell.dart';
+import 'package:panopticontrol_window/src/theme.dart';
 import 'package:panopticontrol_window/src/transport.dart';
 
 import 'fake_transport.dart';
@@ -183,5 +185,25 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pump();
     expect(find.text('Waiting for the process list…'), findsOneWidget);
+  });
+
+  testWidgets('settings: picking a theme applies and saves it', (tester) async {
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final saved = <ThemeChoice>[];
+    final t = FakeTransport();
+    final s = ServiceConnection(t, ownMemory: () => 90 * 1024 * 1024);
+    final themes = ThemeController(ThemeChoice.paper, onChanged: saved.add);
+    await tester.pumpWidget(PanopticontrolApp(service: s, themes: themes));
+    await tester.tap(find.text('Settings'));
+    await tester.pump();
+    await tester.tap(find.text('Terminal'));
+    await tester.pump(); // starts MaterialApp's theme animation
+    await tester.pump(const Duration(milliseconds: 500)); // ... and finishes it
+    expect(saved, [ThemeChoice.terminal]);
+    final context = tester.element(find.byType(Shell));
+    expect(context.palette.font, 'JetBrains Mono');
+    expect(find.text('THEME'), findsOneWidget); // Terminal shows labels in capitals
   });
 }

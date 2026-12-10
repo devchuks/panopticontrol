@@ -108,13 +108,13 @@ class OverviewPage extends StatelessWidget {
         CardRow([
           Panel(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Padding(padding: const EdgeInsets.only(bottom: 2), child: Text('Alerts', style: labelStyle(context))),
+              Padding(padding: const EdgeInsets.only(bottom: 2), child: LabelText('Alerts')),
               const EmptyRow('No alerts yet. Alerts (temperature, disk filling, data cap) come in batch 7.'),
             ]),
           ),
           Panel(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Padding(padding: const EdgeInsets.only(bottom: 2), child: Text('Recent', style: labelStyle(context))),
+              Padding(padding: const EdgeInsets.only(bottom: 2), child: LabelText('Recent')),
               const EmptyRow('Crashes, updates and installs appear here once the timeline is built (batch 7).'),
             ]),
           ),
@@ -162,7 +162,7 @@ class _GpusCard extends StatelessWidget {
       label: gpus.length == 1 ? 'GPU' : 'GPUs',
       value: formatPercent(top),
       valueWidget: top == null ? const NotYet() : null,
-      detail: '${parts.join(' · ')} (temps in batch 6)',
+      detail: parts.join(' · '), // temperatures and clocks come in batch 6
       chart: Sparkline(service.gpus[busiest['name']]?.values ?? const [], maxValue: 100),
     );
   }

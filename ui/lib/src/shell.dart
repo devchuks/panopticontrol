@@ -8,6 +8,7 @@ import 'format.dart';
 import 'pages/later_pages.dart';
 import 'pages/overview.dart';
 import 'pages/processes.dart';
+import 'pages/settings.dart';
 import 'pages/system_info.dart';
 import 'service.dart';
 import 'theme.dart';
@@ -52,8 +53,7 @@ final pages = <PageInfo>[
   const PageInfo('Tools', 'Developer', Icons.code, batch: 8,
       what: 'Ports, WSL distros, Docker containers, tool versions, PATH problems, Git repos with uncommitted work.'),
   PageInfo('Tools', 'Ask AI', Icons.smart_toy_outlined, builder: (_) => const AskAiPage()),
-  const PageInfo('Tools', 'Settings', Icons.settings_outlined, batch: 10,
-      what: 'Privacy, data cap, alert levels, how long history is kept, start with Windows, theme.'),
+  PageInfo('Tools', 'Settings', Icons.settings_outlined, builder: (_) => const SettingsPage()),
 ];
 
 class Shell extends StatefulWidget {
@@ -136,7 +136,7 @@ class _TopBar extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: p.surface2,
+        color: p.chrome,
         border: Border(bottom: BorderSide(color: p.border, width: hairline)),
       ),
       child: Row(children: [
@@ -149,7 +149,7 @@ class _TopBar extends StatelessWidget {
             message: 'Search and commands come in batch 3',
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(color: p.field, borderRadius: BorderRadius.circular(radius)),
+              decoration: BoxDecoration(color: p.field, borderRadius: BorderRadius.circular(context.palette.radius)),
               child: Row(children: [
                 Icon(Icons.search, size: 14, color: p.textMuted),
                 const SizedBox(width: 6),
@@ -173,7 +173,7 @@ class _TopBar extends StatelessWidget {
         Tooltip(
           message: 'Refresh now (F5)',
           child: InkWell(
-            borderRadius: BorderRadius.circular(radius),
+            borderRadius: BorderRadius.circular(context.palette.radius),
             onTap: service.refresh,
             child: Padding(
               padding: const EdgeInsets.all(3),
@@ -210,29 +210,30 @@ class _Sidebar extends StatelessWidget {
         children.add(wide
             ? Padding(
                 padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
-                child: Text(group, style: TextStyle(fontSize: TextSizes.group, color: p.textMuted)),
+                child: Text(p.upperLabels ? group.toUpperCase() : group,
+                    style: TextStyle(fontSize: TextSizes.group, color: p.textMuted, letterSpacing: p.labelSpacing)),
               )
             : Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Divider(color: p.border)));
       }
       final on = i == selected;
       final item = Material(
         color: on ? p.selected : Colors.transparent,
-        borderRadius: BorderRadius.circular(radius),
+        borderRadius: BorderRadius.circular(context.palette.radius),
         child: InkWell(
-          borderRadius: BorderRadius.circular(radius),
+          borderRadius: BorderRadius.circular(context.palette.radius),
           onTap: () => onSelect(i),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
             child: Row(
               mainAxisAlignment: wide ? MainAxisAlignment.start : MainAxisAlignment.center,
               children: [
-                Icon(page.icon, size: 16, color: on ? p.text : p.textSecondary),
+                Icon(page.icon, size: 16, color: on ? p.selectedText : p.textSecondary),
                 if (wide) ...[
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(page.title,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: TextSizes.nav, color: on ? p.text : p.textSecondary)),
+                        style: TextStyle(fontSize: TextSizes.nav, color: on ? p.selectedText : p.textSecondary)),
                   ),
                 ],
               ],
@@ -248,7 +249,7 @@ class _Sidebar extends StatelessWidget {
     return Container(
       width: wide ? 160 : 52,
       decoration: BoxDecoration(
-        color: p.surface2,
+        color: p.chrome,
         border: Border(right: BorderSide(color: p.border, width: hairline)),
       ),
       child: ListView(padding: const EdgeInsets.fromLTRB(6, 4, 6, 8), children: children),
@@ -281,7 +282,7 @@ class StatusBar extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
       decoration: BoxDecoration(
-        color: p.surface2,
+        color: p.chrome,
         border: Border(top: BorderSide(color: p.border, width: hairline)),
       ),
       child: Row(
