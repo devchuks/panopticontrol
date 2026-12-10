@@ -1,0 +1,14 @@
+# Local-only project notes and AI rules (never committed; they describe the developer's own PC)
+/docs/
+/AGENTS.md
+/CLAUDE.md
+/.claude/
+
+# Build output
+/build/
+/out/
+
+# Editor files
+/.vs/
+/.vscode/
+*.user
