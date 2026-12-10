@@ -20,10 +20,10 @@ pc::ProcessList snapshot(std::chrono::seconds time, std::initializer_list<pc::Pr
 
 TEST(ProcessMonitor, AReusedIdGetsASeparateCpuBaseline) {
     pc::test::FakeProcessSource source({
-        snapshot(0s, {{13, 0, "old", 10, 1'000'000, 1000}}),
-        snapshot(5s, {{13, 0, "old", 10, 26'000'000, 1200}}),
-        snapshot(10s, {{13, 0, "new", 20, 2'000'000, 1200}}),
-        snapshot(15s, {{13, 0, "new", 20, 22'000'000, 1500}}),
+        snapshot(0s, {{13, 0, "old", 10, 1'000'000, 1000, {}}}),
+        snapshot(5s, {{13, 0, "old", 10, 26'000'000, 1200, {}}}),
+        snapshot(10s, {{13, 0, "new", 20, 2'000'000, 1200, {}}}),
+        snapshot(15s, {{13, 0, "new", 20, 22'000'000, 1500, {}}}),
     });
     pc::ProcessMonitor monitor(source);
     EXPECT_FALSE(monitor.poll().tree.at(0).cpu_percent);
@@ -34,8 +34,8 @@ TEST(ProcessMonitor, AReusedIdGetsASeparateCpuBaseline) {
 
 TEST(ProcessMonitor, TreeLinksOnlyToAKnownOlderParent) {
     pc::test::FakeProcessSource source({
-        snapshot(0s, {{1, 0, "parent", 30, 0, 100}, {2, 1, "child", 40, 0, 100},
-                      {3, 1, "orphan", 10, 0, 100}, {4, 1, "protected", {}, {}, {}}}),
+        snapshot(0s, {{1, 0, "parent", 30, 0, 100, {}}, {2, 1, "child", 40, 0, 100, {}},
+                      {3, 1, "orphan", 10, 0, 100, {}}, {4, 1, "protected", {}, {}, {}, {}}}),
     });
     pc::ProcessMonitor monitor(source);
     const auto result = monitor.poll();
@@ -51,9 +51,9 @@ TEST(ProcessMonitor, TreeLinksOnlyToAKnownOlderParent) {
 
 TEST(ProcessMonitor, ResultFromAClosedProcessDoesNotReachItsReplacement) {
     pc::test::FakeProcessSource source({
-        snapshot(0s, {{13, 0, "old", 10, 0, 100}}),
-        snapshot(5s, {{13, 0, "new", 20, 0, 100}}),
-        snapshot(10s, {{13, 0, "new", 20, 0, 100}}),
+        snapshot(0s, {{13, 0, "old", 10, 0, 100, {}}}),
+        snapshot(5s, {{13, 0, "new", 20, 0, 100, {}}}),
+        snapshot(10s, {{13, 0, "new", 20, 0, 100, {}}}),
     });
     pc::ProcessMonitor monitor(source);
     monitor.poll();
@@ -73,7 +73,7 @@ TEST(ProcessMonitor, MinuteKeepsAtMostTwentyDistinctCpuAndRamLeaders) {
     pc::ProcessList start = snapshot(5s, {});
     for (unsigned id = 1; id <= 30; ++id) {
         start.items.push_back({id, 0, "program " + std::to_string(id), 1, 0,
-                               static_cast<std::uint64_t>(31 - id) * 1024});
+                               static_cast<std::uint64_t>(31 - id) * 1024, {}});
     }
     auto next = start;
     next.captured_at += 5s;
