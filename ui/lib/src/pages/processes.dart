@@ -6,6 +6,7 @@
 import 'package:flutter/material.dart';
 
 import '../format.dart';
+import '../process_icons.dart';
 import '../service.dart';
 import '../theme.dart';
 import '../widgets.dart';
@@ -13,8 +14,9 @@ import '../widgets.dart';
 enum _Sort { tree, name, cpu, memory, publisher }
 
 class ProcessesPage extends StatefulWidget {
-  const ProcessesPage({super.key, required this.service});
+  const ProcessesPage({super.key, required this.service, this.icons});
   final ServiceConnection service;
+  final ProcessIcons? icons; // defaults to ProcessIcons.shared
 
   @override
   State<ProcessesPage> createState() => _ProcessesPageState();
@@ -29,8 +31,19 @@ class _ProcessesPageState extends State<ProcessesPage> {
   // Column shares from the mock-up: 34% / 12% / 15% / 13% / 13% / 13%.
   static const _flex = [34, 12, 15, 13, 13, 13];
 
+  ProcessIcons get _icons => widget.icons ?? ProcessIcons.shared;
+
+  void _iconsArrived() => setState(() {});
+
+  @override
+  void initState() {
+    super.initState();
+    _icons.addListener(_iconsArrived);
+  }
+
   @override
   void dispose() {
+    _icons.removeListener(_iconsArrived);
     _filter.dispose();
     super.dispose();
   }
@@ -180,7 +193,14 @@ class _ProcessesPageState extends State<ProcessesPage> {
       selected: key == _selected,
       onTap: () => setState(() => _selected = key == _selected ? null : key),
       cells: [
-        Padding(padding: EdgeInsets.only(left: indent), child: cellText(context, r['name'] as String)),
+        Padding(
+          padding: EdgeInsets.only(left: indent),
+          child: Row(children: [
+            _icon(context, r['path'] as String? ?? ''),
+            const SizedBox(width: 6),
+            Expanded(child: cellText(context, r['name'] as String)),
+          ]),
+        ),
         cellText(context, cpu == null ? '—' : '${cpu.toStringAsFixed(1)}%',
             color: (cpu ?? 0) > 10 ? p.warningText : null),
         cellText(context, formatBytes(r['ram_bytes'] as num?)),
@@ -188,6 +208,17 @@ class _ProcessesPageState extends State<ProcessesPage> {
         cellText(context, '—', color: p.textMuted),
         Align(alignment: Alignment.centerLeft, child: _publisher(context, r['signature'] as String)),
       ],
+    );
+  }
+
+  // Only rows on screen are built, so only their icons are loaded.
+  Widget _icon(BuildContext context, String path) {
+    final image = _icons.iconFor(path);
+    return SizedBox.square(
+      dimension: 16,
+      child: image == null
+          ? Icon(Icons.memory, size: 14, color: context.palette.textMuted)
+          : RawImage(image: image, width: 16, height: 16, filterQuality: FilterQuality.medium),
     );
   }
 
