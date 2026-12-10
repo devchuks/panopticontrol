@@ -4,7 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <deque>
+#include <filesystem>
+#include <map>
 #include <thread>
 
 namespace {
@@ -131,3 +135,168 @@ TEST(FileIndexApi, RefusesAScanThatWouldNotFit) {
     EXPECT_EQ(api.status()["state"], "failed");
     EXPECT_NE(api.status()["error"].get<std::string>().find("memory"), std::string::npos);
 }
+
+// ---------- live updates and space history (batch 4) ----------
+
+namespace {
+
+// A change journal fed by the test: queued batches, and the current state of each changed slot.
+struct JournalState {
+    std::mutex mutex;
+    std::deque<pc::JournalBatch> batches;
+    std::map<std::uint32_t, pc::IndexUpdate> records;
+    std::int64_t next = 10;
+    bool fail_next = false;
+
+    void change(pc::IndexUpdate u) {
+        std::lock_guard lock(mutex);
+        records[u.slot] = u;
+        batches.push_back({next + 1, {u.slot}});
+        ++next;
+    }
+};
+
+class FakeJournal final : public pc::ChangeJournal {
+public:
+    explicit FakeJournal(std::shared_ptr<JournalState> s) : s_(std::move(s)) {}
+    std::optional<pc::JournalRange> range() override {
+        std::lock_guard lock(s_->mutex);
+        return pc::JournalRange{{1, 1, s_->next}, 0, 0};
+    }
+    std::optional<pc::JournalBatch> read(pc::JournalCursor c, bool, std::stop_token) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::lock_guard lock(s_->mutex);
+        if (s_->fail_next) {
+            s_->fail_next = false;
+            return std::nullopt;
+        }
+        if (s_->batches.empty()) return pc::JournalBatch{c.next, {}};
+        auto b = s_->batches.front();
+        s_->batches.pop_front();
+        return b;
+    }
+    std::optional<pc::IndexUpdate> record(std::uint32_t slot) override {
+        std::lock_guard lock(s_->mutex);
+        if (auto it = s_->records.find(slot); it != s_->records.end()) return it->second;
+        pc::IndexUpdate vacant;
+        vacant.slot = slot;
+        return vacant;
+    }
+
+private:
+    std::shared_ptr<JournalState> s_;
+};
+
+pc::IndexUpdate file_update(std::uint32_t slot, std::uint64_t parent, std::uint16_t parent_seq, std::string name,
+                            std::uint64_t size) {
+    pc::IndexUpdate u;
+    u.slot = slot;
+    u.sequence = 1;
+    u.size = size;
+    u.allocated = size;
+    u.names.push_back({{parent, parent_seq}, std::move(name)});
+    return u;
+}
+
+struct LiveFixture {
+    std::filesystem::path dir = std::filesystem::path(PANOPTICONTROL_TEST_DATA_DIR) /
+                                ::testing::UnitTest::GetInstance()->current_test_info()->name();
+    std::shared_ptr<JournalState> journal = std::make_shared<JournalState>();
+    std::atomic<int> scans{0};
+    std::atomic<std::int64_t> clock{1'765'000'800};
+    std::unique_ptr<pc::SpaceHistory> history;
+    pc::ThreadPool pool{2, 4};
+    std::unique_ptr<pc::ipc::FileIndexApi> api;
+
+    LiveFixture() {
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        history = std::make_unique<pc::SpaceHistory>(dir / "space.sqlite3");
+        pc::ipc::FileIndexApi::Options o;
+        o.journal = [this] { return std::make_unique<FakeJournal>(journal); };
+        o.history = history.get();
+        o.now = [this] { return clock.load(); };
+        o.poll_every = std::chrono::milliseconds(5);
+        api = std::make_unique<pc::ipc::FileIndexApi>(
+            pool, [this] { ++scans; return small_drive(); }, o, [](const json&) {});
+    }
+    ~LiveFixture() { api.reset(); }
+
+    json wait_ready() {
+        for (int i = 0; i < 500; ++i) {
+            const auto st = api->status();
+            if (st["state"] == "ready") return st;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return api->status();
+    }
+    template <typename F>
+    bool eventually(F&& f) {
+        for (int i = 0; i < 300; ++i) {
+            if (f()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+};
+
+}  // namespace
+
+TEST(FileIndexApiLive, NewFilesShowUpWithinAPollAndBigOnesAreRecorded) {
+    LiveFixture f;
+    f.api->handle("index_start", nullptr);
+    ASSERT_EQ(f.wait_ready()["state"], "ready");
+    f.journal->change(file_update(12, 5, 5, "new big.iso", 2ull << 30));
+    EXPECT_TRUE(f.eventually([&] { return f.api->handle("search", {{"text", "new big"}})["total"] == 1; }));
+    EXPECT_EQ(f.api->handle("folder", json::object())["folder"]["allocated"], (5ull << 30) + 12'288 + (1ull << 30) + (2ull << 30));
+    const auto st = f.api->status();
+    EXPECT_EQ(st["live"]["active"], true);
+    EXPECT_GE(st["live"]["changes"].get<int>(), 1);
+    const auto files = f.api->handle("space_new_files", json::object());
+    ASSERT_EQ(files["items"].size(), 1u);
+    EXPECT_EQ(files["items"][0]["path"], "C:\\new big.iso");
+    EXPECT_EQ(files["items"][0]["kind"], "new");
+}
+
+TEST(FileIndexApiLive, AJournalThatCantBeFollowedTriggersARebuild) {
+    LiveFixture f;
+    f.api->handle("index_start", nullptr);
+    ASSERT_EQ(f.wait_ready()["state"], "ready");
+    {
+        std::lock_guard lock(f.journal->mutex);
+        f.journal->fail_next = true;
+    }
+    EXPECT_TRUE(f.eventually([&] { return f.scans.load() == 2 && f.api->status()["state"] == "ready"; }));
+}
+
+TEST(FileIndexApiLive, HourlyTotalsGiveGrowthAndWatchedFolderAlerts) {
+    LiveFixture f;
+    f.api->handle("index_start", nullptr);
+    ASSERT_EQ(f.wait_ready()["state"], "ready");
+    EXPECT_EQ(f.api->handle("watch_add", {{"path", "c:\\games"}, {"alert_bytes", 1ull << 30}})["path"], "C:\\Games");
+    f.clock += 3600;
+    f.journal->change(file_update(9, 8, 1, "big game.pak", 8ull << 30));  // grew by 3 GB
+    EXPECT_TRUE(f.eventually([&] {
+        return f.api->handle("search", {{"text", "big game"}, {"min_size", 8ull << 30}})["total"] == 1;
+    }));
+    f.api->record_hour();
+
+    const auto growth = f.api->handle("space_growth", {{"period", "hour"}});
+    ASSERT_FALSE(growth["since"].is_null()) << growth.dump();
+    ASSERT_FALSE(growth["grew"].empty()) << growth.dump();
+    EXPECT_EQ(growth["grew"][0]["path"], "C:\\Games");
+    EXPECT_EQ(growth["grew"][0]["delta"], 3ll << 30);
+    EXPECT_EQ(growth["drive"]["delta"], 3ll << 30);
+    const auto alerts = f.api->handle("space_alerts", json::object());
+    ASSERT_EQ(alerts["items"].size(), 1u);
+    EXPECT_EQ(alerts["items"][0]["path"], "C:\\Games");
+    const auto history = f.api->handle("space_history", {{"path", "C:\\Games"}});
+    EXPECT_EQ(history["points"].size(), 2u);
+    EXPECT_EQ(f.api->handle("watch_list", json::object())["items"][0]["allocated"], (8ull << 30) + 12'288);
+
+    f.api->handle("search_save", {{"name", "Big"}, {"query", {{"min_size", 1ull << 30}}}});
+    EXPECT_EQ(f.api->handle("saved_searches", json::object())["items"][0]["query"]["min_size"], 1ull << 30);
+    EXPECT_EQ(f.api->handle("search_delete", {{"name", "Big"}})["deleted"], true);
+    EXPECT_EQ(f.api->handle("watch_remove", {{"path", "C:\\Games"}})["removed"], true);
+}
+

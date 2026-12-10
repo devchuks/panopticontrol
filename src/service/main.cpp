@@ -21,6 +21,7 @@
 #include "core/history_store.h"
 #include "core/thread_pool.h"
 #include "core/mft_scan.h"
+#include "core/space_history.h"
 #include "ipc/file_index_api.h"
 #include "ipc/hub.h"
 #include "ipc/payloads.h"
@@ -28,6 +29,7 @@
 #include "platform/tray_win.h"
 #include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
+#include "platform/windows_change_journal.h"
 #include "platform/windows_volume.h"
 
 #include <algorithm>
@@ -349,9 +351,23 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     // The Search and Space pages (batch 3): the C: file list, built on request.
     ipc::Hub* hub_for_index = nullptr;
     std::mutex hub_for_index_mutex;
+    // Space over time (batch 4): its own capped database, next to the readings history.
+    std::unique_ptr<SpaceHistory> space_history;
+    try {
+        space_history = std::make_unique<SpaceHistory>(data.root() / "space.sqlite3");
+    } catch (const std::exception& error) {
+        log.warn(std::string("space history unavailable: ") + error.what());
+    }
     ipc::FileIndexApi::Options index_options;
     index_options.memory_headroom = index_headroom;
     index_options.elevated = platform::process_is_elevated();
+    index_options.journal = [] { return std::make_unique<platform::WindowsChangeJournal>('C'); };
+    index_options.history = space_history.get();
+    {
+        // Changes to the app's own files (logs, databases) must not show up as disk growth.
+        const auto own = data.root().u8string();
+        index_options.excluded_path.assign(own.begin(), own.end());
+    }
     ipc::FileIndexApi index_api(
         pool, [] { return std::make_unique<platform::WindowsVolume>('C'); }, index_options,
         [&](const nlohmann::json& st) {
@@ -392,6 +408,16 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     {
         std::lock_guard lock(hub_for_index_mutex);
         hub_for_index = &hub;
+    }
+    // As administrator, build the C: list at start so space history and live updates run on
+    // their own (batch 4). Without admin the window shows how to start it.
+    if (index_options.elevated) {
+        try {
+            index_api.handle("index_start", nullptr);
+            log.info("file list: building C: at start");
+        } catch (const std::exception& error) {
+            log.warn(std::string("file list not started: ") + error.what());
+        }
     }
     platform::PipeServer pipe(hub, {}, [&log](const std::string& line) { log.warn(line); });
     if (std::string error; !pipe.start(error)) {
