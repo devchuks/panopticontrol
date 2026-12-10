@@ -1,6 +1,7 @@
 #include "platform/tray_win.h"
 
 #include "platform/unique_handle.h"
+#include "resource.h"
 
 #include <future>
 
@@ -29,9 +30,16 @@ bool add_icon(HWND hwnd) {
     nid.uID = icon_id;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = tray_message;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    const auto custom = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    nid.hIcon = custom ? custom : LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(nid.szTip, L"Panopticontrol is running");
-    return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    const bool added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (custom) {
+        DestroyIcon(custom);  // The shell has taken its own copy.
+    }
+    return added;
 }
 
 void remove_icon(HWND hwnd) {

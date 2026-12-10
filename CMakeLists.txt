@@ -15,14 +15,14 @@ include(cmake/Json.cmake)
 # Warning flags, shared by every target we own (not by third-party code).
 add_library(panopticontrol_warnings INTERFACE)
 if(MSVC)
-  target_compile_options(panopticontrol_warnings INTERFACE /W4 /permissive- /utf-8)
+  target_compile_options(panopticontrol_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8>")
   if(PANOPTICONTROL_WARNINGS_AS_ERRORS)
-    target_compile_options(panopticontrol_warnings INTERFACE /WX)
+    target_compile_options(panopticontrol_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/WX>)
   endif()
 else()
-  target_compile_options(panopticontrol_warnings INTERFACE -Wall -Wextra -Wpedantic -Wshadow)
+  target_compile_options(panopticontrol_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Wshadow>")
   if(PANOPTICONTROL_WARNINGS_AS_ERRORS)
-    target_compile_options(panopticontrol_warnings INTERFACE -Werror)
+    target_compile_options(panopticontrol_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
   endif()
 endif()
 
@@ -64,6 +64,15 @@ target_link_libraries(panopticontrol-service PRIVATE panopticore panopticontrol_
 
 # Small command-line client for the pipe: for checking the service by hand and in scripts.
 if(WIN32)
+  enable_language(RC)
+  set(PANOPTICONTROL_ICON "${CMAKE_CURRENT_SOURCE_DIR}/ui/windows/runner/resources/app_icon.ico")
+  configure_file(src/service/panopticontrol.rc.in panopticontrol.rc @ONLY)
+  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/panopticontrol.rc"
+    PROPERTIES OBJECT_DEPENDS "${PANOPTICONTROL_ICON}")
+  target_sources(panopticontrol-service PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/panopticontrol.rc")
+  target_include_directories(panopticore PRIVATE ui/windows/runner)
+  target_include_directories(panopticontrol-service PRIVATE ui/windows/runner)
+
   add_executable(panopticontrol-pipe-client tools/pipe_client.cpp)
   target_link_libraries(panopticontrol-pipe-client PRIVATE panopticore panopticontrol_warnings)
 endif()
