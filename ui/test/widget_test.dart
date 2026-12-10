@@ -279,7 +279,7 @@ void main() {
     }
   }
 
-  testWidgets('search: build the file list, then type to search with filters', (tester) async {
+  testWidgets('search starts on Search or Enter after the file list is built', (tester) async {
     final (t, _) = await pumpApp(tester);
     t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: indexMethods);
     await tester.tap(find.text('Search').first);
@@ -300,15 +300,17 @@ void main() {
     t.event('index', {'state': 'ready', 'files': 1234567, 'finished_at': 1700000000, 'seconds': 8.4, 'memory_bytes': 80 << 20}, seq: 2);
     await tester.pump();
     expect(find.textContaining('1,234,567 files on C:'), findsOneWidget);
-    var search = t.ofType('request').last;
-    expect(search['method'], 'search'); // a finished build shows everything straight away
-    answer(t, 'search', {'total': 0, 'items': [], 'took_ms': 3});
-    await tester.pump();
+    List<Map<String, dynamic>> searches() => t.ofType('request').where((r) => r['method'] == 'search').toList();
+    final searchButton = find.widgetWithText(FilledButton, 'Search');
+    expect(searches(), isEmpty);
+    expect(tester.widget<FilledButton>(searchButton).onPressed, isNull);
 
     await tester.enterText(find.byType(TextField).first, 'holiday');
-    await tester.pump(const Duration(milliseconds: 200)); // typing pause
-    search = t.ofType('request').last;
-    expect(search['params']['text'], 'holiday');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(searches(), isEmpty);
+    await tester.tap(searchButton);
+    await tester.pump();
+    expect(searches().single['params']['text'], 'holiday');
     answer(t, 'search', {
       'total': 2,
       'items': [item('holiday.mp4', r'C:\Users\me\holiday.mp4', 3 << 30), item('Holiday', r'C:\Users\Holiday', 1 << 20, dir: true)],
@@ -319,10 +321,17 @@ void main() {
     expect(find.text(r'C:\Users\me'), findsOneWidget);
     expect(find.text('3.0 GB'), findsOneWidget);
     expect(find.textContaining('2 matches · 12 ms'), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsNWidgets(2)); // folder filter and folder row
+    expect(find.byIcon(Icons.description_outlined), findsOneWidget);
 
     await tester.tap(find.text('> 1 GB'));
     await tester.pump();
-    expect(t.ofType('request').last['params']['min_size'], 1 << 30);
+    expect(searches(), hasLength(1));
+    await tester.showKeyboard(find.byType(TextField).first);
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    expect(searches(), hasLength(2));
+    expect(searches().last['params']['min_size'], 1 << 30);
     await tester.tap(find.text('Size'));
     await tester.pump();
     expect(t.ofType('request').last['params']['sort'], 'size');
@@ -345,10 +354,16 @@ void main() {
       'parent': null,
       'items': [item('Users', r'C:\Users', 8 << 30, dir: true), item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)],
     });
-    answer(t, 'biggest', {'items': [item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)]});
-    answer(t, 'types', {'categories': [{'key': 'Video', 'size': 5 << 30, 'allocated': 5 << 30, 'files': 3}], 'extensions': []});
     await tester.pump();
     expect(find.text('Users'), findsOneWidget);
+    expect(find.text('pagefile.sys'), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.description_outlined), findsOneWidget);
+    expect(find.text('Loading biggest files…'), findsOneWidget);
+    answer(t, 'biggest', {'items': [item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)]});
+    await tester.pump();
+    answer(t, 'types', {'categories': [{'key': 'Video', 'size': 5 << 30, 'allocated': 5 << 30, 'files': 3}], 'extensions': []});
+    await tester.pump();
     expect(find.text('8.0 GB'), findsNWidgets(2)); // on disk and size
     expect(find.text('Video'), findsOneWidget);
     expect(find.text('pagefile.sys'), findsNWidgets(2)); // in the folder and in Biggest files
@@ -356,10 +371,20 @@ void main() {
     await tester.tap(find.text('Users'));
     await tester.pump();
     expect(t.ofType('request').where((r) => r['method'] == 'folder').last['params']['path'], r'C:\Users');
+    expect(find.text('Loading folder…'), findsOneWidget);
     answer(t, 'folder', {'folder': item('Users', r'C:\Users', 8 << 30, dir: true), 'parent': r'C:\', 'items': []});
-    answer(t, 'biggest', {'items': []});
-    answer(t, 'types', {'categories': [], 'extensions': []});
     await tester.pump();
     expect(find.text('This folder is empty.'), findsOneWidget);
+
+    final requestCount = t.ofType('request').length;
+    await tester.tap(find.text('C:'));
+    await tester.pump();
+    expect(t.ofType('request'), hasLength(requestCount)); // back to a remembered folder
+    expect(find.text('Video'), findsOneWidget);
+    answer(t, 'biggest', {'items': [item('late.txt', r'C:\Users\late.txt', 10)]});
+    await tester.pump();
+    expect(t.ofType('request'), hasLength(requestCount)); // the old folder skips its next request
+    expect(find.text('late.txt'), findsNothing);
+    expect(find.text('pagefile.sys'), findsNWidgets(2));
   });
 }

@@ -228,10 +228,11 @@ class ChipButton extends StatelessWidget {
 
 /// Small text field with a hairline border (the mock-up's `input`).
 class FieldBox extends StatelessWidget {
-  const FieldBox({super.key, required this.controller, required this.hint, this.onChanged, this.icon});
+  const FieldBox({super.key, required this.controller, required this.hint, this.onChanged, this.onSubmitted, this.icon});
   final TextEditingController controller;
   final String hint;
   final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
   final IconData? icon;
 
   @override
@@ -244,6 +245,8 @@ class FieldBox extends StatelessWidget {
       child: TextField(
         controller: controller,
         onChanged: onChanged,
+        onSubmitted: onSubmitted,
+        textInputAction: onSubmitted == null ? null : TextInputAction.search,
         style: TextStyle(fontSize: 12, color: p.text),
         decoration: InputDecoration(
           isDense: true,
