@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$processNames = @('panopticontrol-service')
+$processNames = @('panopticontrol_window', 'panopticontrol-service')
 $serviceName = 'Panopticontrol'
 $etwPrefix = 'Panopticontrol'
 $problems = @()
