@@ -930,4 +930,55 @@ SearchResult FileIndex::search(const SearchQuery& q, std::stop_token stop) const
     return result;
 }
 
+// ---------- one file, re-read ----------
+
+IndexUpdate index_update_from(std::uint32_t slot, const ParsedRecord& base,
+                              std::span<const ParsedRecord> extensions) {
+    IndexUpdate u;
+    u.slot = slot;
+    u.sequence = base.sequence;
+    if (!base.in_use || base.base.record != 0) return u;  // vacant, or not a file's own record
+    u.directory = base.is_directory;
+    std::uint64_t allocated = 0;
+    unsigned flags = 0;
+    auto take = [&](const ParsedRecord& rec) {
+        if (rec.has_standard_info) {
+            u.modified = filetime_to_unix(rec.modified);
+            if (rec.attributes & attr::hidden) flags |= record_flag::hidden;
+            if (rec.attributes & attr::system) flags |= record_flag::system;
+            if (rec.attributes & attr::readonly) flags |= record_flag::readonly;
+            if (rec.attributes & attr::reparse_point) flags |= record_flag::reparse;
+            if (rec.attributes & attr::compressed) flags |= record_flag::compressed;
+            if (rec.attributes & attr::sparse) flags |= record_flag::sparse;
+            if (rec.attributes & attr::encrypted) flags |= record_flag::encrypted;
+        }
+        if (rec.has_data) {
+            u.size = rec.data_size;
+            allocated += rec.data_allocated;
+        }
+        if (rec.has_wof) {
+            flags |= record_flag::wof;
+            allocated += rec.wof_allocated;
+        }
+        for (const auto& n : rec.names) {
+            if (n.space == NameSpace::dos) continue;
+            std::vector<char> utf8;
+            append_utf8(n.name, utf8);
+            u.names.push_back({n.parent, std::string(utf8.begin(), utf8.end())});
+        }
+    };
+    take(base);
+    for (const auto& ext : extensions) {
+        if (ext.in_use && ext.base.record == slot) take(ext);
+    }
+    if (u.directory) {
+        u.size = 0;
+        allocated = 0;
+    }
+    u.allocated = allocated;
+    u.flags = static_cast<std::uint8_t>(flags);
+    return u;
+}
+
 }  // namespace pc
+

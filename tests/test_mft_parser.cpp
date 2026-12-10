@@ -182,3 +182,10 @@ TEST(MftRecord, RejectsAttributesThatRunOffTheRecord) {
     B::put<std::uint32_t>(bytes, 0x18, static_cast<std::uint32_t>(first + 8));
     EXPECT_FALSE(pc::parse_file_record(bytes, r));
 }
+
+TEST(MftRecord, ListsTheRecordsNamedInAnAttributeList) {
+    const auto r = parse_ok(RecordBuilder(40).standard_info(0, 0).attribute_list({40, 900, 900, 901}));
+    EXPECT_EQ(r.attribute_records, (std::vector<std::uint64_t>{40, 900, 901}));
+    EXPECT_FALSE(r.attribute_list_elsewhere);
+}
+

@@ -242,4 +242,10 @@ std::string to_utf8(std::u16string_view text);
 // FILETIME (100 ns ticks since 1601) to Unix seconds, clamped to 0..UINT32_MAX.
 std::uint32_t filetime_to_unix(std::uint64_t filetime);
 
+// One file's current state for FileIndex::apply, from its base record and the extension records
+// its attribute list names (same size rules as a full scan). A record not in use, or one that is
+// itself an extension record, gives an update with no names (the slot is vacant for the index).
+IndexUpdate index_update_from(std::uint32_t slot, const ParsedRecord& base,
+                              std::span<const ParsedRecord> extensions);
+
 }  // namespace pc
