@@ -104,6 +104,8 @@ Future<Map<String, IconPixels?>> loadWindowsIcons(List<String> paths) =>
 
 typedef _ExtractIconExNative = Uint32 Function(Pointer<Utf16>, Int32, Pointer<IntPtr>, Pointer<IntPtr>, Uint32);
 typedef _ExtractIconEx = int Function(Pointer<Utf16>, int, Pointer<IntPtr>, Pointer<IntPtr>, int);
+typedef _StockIconNative = Int32 Function(Int32, Uint32, Pointer<Uint8>);
+typedef _StockIcon = int Function(int, int, Pointer<Uint8>);
 typedef _HandleBoolNative = Int32 Function(IntPtr);
 typedef _HandleBool = int Function(int);
 typedef _GetIconInfoNative = Int32 Function(IntPtr, Pointer<Uint8>);
@@ -123,6 +125,7 @@ class _Win {
     final user32 = DynamicLibrary.open('user32.dll');
     final gdi32 = DynamicLibrary.open('gdi32.dll');
     extractIconEx = shell32.lookupFunction<_ExtractIconExNative, _ExtractIconEx>('ExtractIconExW');
+    stockIcon = shell32.lookupFunction<_StockIconNative, _StockIcon>('SHGetStockIconInfo');
     destroyIcon = user32.lookupFunction<_HandleBoolNative, _HandleBool>('DestroyIcon');
     getIconInfo = user32.lookupFunction<_GetIconInfoNative, _GetIconInfo>('GetIconInfo');
     getDC = user32.lookupFunction<_GetDCNative, _GetDC>('GetDC');
@@ -132,6 +135,7 @@ class _Win {
     deleteObject = gdi32.lookupFunction<_HandleBoolNative, _HandleBool>('DeleteObject');
   }
   late final _ExtractIconEx extractIconEx;
+  late final _StockIcon stockIcon;
   late final _HandleBool destroyIcon;
   late final _GetIconInfo getIconInfo;
   late final _GetDC getDC;
@@ -147,10 +151,18 @@ IconPixels? _readIcon(String path) {
   final w = _win ??= _Win();
   return using((arena) {
     final small = arena<IntPtr>();
-    if (w.extractIconEx(path.toNativeUtf16(allocator: arena), 0, nullptr, small, 1) == 0 || small.value == 0) {
-      return null;
+    var icon = 0;
+    if (w.extractIconEx(path.toNativeUtf16(allocator: arena), 0, nullptr, small, 1) != 0) icon = small.value;
+    if (icon == 0) {
+      // No icon of its own (svchost, dwm...) or a file we can't read: Windows' standard program
+      // icon, as Task Manager shows. SHSTOCKICONINFO (x64): cbSize, padding, hIcon @8, ... 544 bytes.
+      const siidApplication = 2, shgsiIcon = 0x100, shgsiSmallIcon = 0x1;
+      final info = arena<Uint8>(544);
+      info.cast<Uint32>().value = 544;
+      if (w.stockIcon(siidApplication, shgsiIcon | shgsiSmallIcon, info) != 0) return null;
+      icon = info.cast<IntPtr>()[1];
+      if (icon == 0) return null;
     }
-    final icon = small.value;
     // ICONINFO (x64): fIcon, xHotspot, yHotspot, padding, hbmMask @16, hbmColor @24.
     final info = arena<Uint8>(32);
     if (w.getIconInfo(icon, info) == 0) {

@@ -4,6 +4,8 @@
 // Also from the UI plan: tree view and a details card. View only; actions come in batch 9.
 // The table is virtualised (fixed row height): only the rows on screen are built.
 
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 import '../format.dart';
@@ -239,7 +241,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
         Padding(
           padding: EdgeInsets.only(left: indent),
           child: Row(children: [
-            _icon(context, r['path'] as String? ?? ''),
+            _icon(context, iconPath(r['path'] as String? ?? '', r['name'] as String)),
             const SizedBox(width: 6),
             Expanded(child: cellText(context, r['name'] as String)),
           ]),
@@ -329,4 +331,14 @@ bool riskyFolder(String path) {
   const risky = [r'\downloads\', r'\desktop\', r'\appdata\local\temp\', r'\windows\temp\',
       r'\appdata\roaming\', r'\users\public\', r'\$recycle.bin\'];
   return risky.any(p.contains);
+}
+
+/// Where to read a process's icon from. Windows won't tell a normal-user program where its own
+/// processes (svchost, csrss...) live, but they are almost all in System32, so try there by name.
+/// Only used for the picture: a wrong guess just shows no icon. Signatures always use the real path.
+String iconPath(String path, String name) {
+  if (path.isNotEmpty) return path;
+  if (!name.toLowerCase().endsWith('.exe') || name.contains(r'\') || name.contains('/')) return '';
+  final windows = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+  return '$windows\\System32\\$name';
 }
