@@ -33,9 +33,9 @@ String _folderOf(String path) {
 }
 
 Widget _entryIcon(BuildContext context, bool folder) => Icon(
-      folder ? Icons.folder : Icons.insert_drive_file_outlined,
+      folder ? Icons.folder_outlined : Icons.description_outlined,
       size: 16,
-      color: folder ? context.palette.warningText : context.palette.textMuted,
+      color: context.palette.textSecondary,
       semanticLabel: folder ? 'Folder' : 'File',
     );
 
@@ -279,7 +279,7 @@ class _SearchPageState extends State<SearchPage> {
                 foregroundColor: p.accentText,
                 side: BorderSide(color: p.accent),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(p.radius)),
-                textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                textStyle: TextStyle(fontFamily: p.font, fontSize: 12, fontWeight: FontWeight.w600),
               ),
               child: const Text('Search'),
             ),

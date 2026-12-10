@@ -321,8 +321,8 @@ void main() {
     expect(find.text(r'C:\Users\me'), findsOneWidget);
     expect(find.text('3.0 GB'), findsOneWidget);
     expect(find.textContaining('2 matches · 12 ms'), findsOneWidget);
-    expect(find.byIcon(Icons.folder), findsOneWidget);
-    expect(find.byIcon(Icons.insert_drive_file_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsNWidgets(2)); // folder filter and folder row
+    expect(find.byIcon(Icons.description_outlined), findsOneWidget);
 
     await tester.tap(find.text('> 1 GB'));
     await tester.pump();
@@ -357,8 +357,8 @@ void main() {
     await tester.pump();
     expect(find.text('Users'), findsOneWidget);
     expect(find.text('pagefile.sys'), findsOneWidget);
-    expect(find.byIcon(Icons.folder), findsOneWidget);
-    expect(find.byIcon(Icons.insert_drive_file_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.description_outlined), findsOneWidget);
     expect(find.text('Loading biggest files…'), findsOneWidget);
     answer(t, 'biggest', {'items': [item('pagefile.sys', r'C:\pagefile.sys', 2 << 30)]});
     await tester.pump();
