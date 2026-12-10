@@ -84,7 +84,8 @@ void SelfCheck::run(std::stop_token stop) {
     }
 }
 
-SelfCheck::Sampler make_process_sampler(const DataDir& data_dir) {
+SelfCheck::Sampler make_process_sampler(const DataDir& data_dir,
+                                       std::function<std::uint64_t()> file_index_bytes) {
     struct State {
         std::filesystem::path root;
         std::uint64_t last_cpu_100ns = 0;
@@ -94,7 +95,7 @@ SelfCheck::Sampler make_process_sampler(const DataDir& data_dir) {
     auto state = std::make_shared<State>();
     state->root = data_dir.root();
 
-    return [state]() {
+    return [state, file_index_bytes]() {
         const platform::ProcessSample s = platform::sample_own_process();
         const auto now = std::chrono::steady_clock::now();
 
@@ -103,6 +104,7 @@ SelfCheck::Sampler make_process_sampler(const DataDir& data_dir) {
         u.handles = s.handles;
         u.threads = s.threads;
         u.data_dir_bytes = folder_size(state->root);
+        if (file_index_bytes) u.file_index_bytes = file_index_bytes();
 
         if (state->has_last) {
             // CPU % = CPU time used / (wall time x number of logical CPUs).

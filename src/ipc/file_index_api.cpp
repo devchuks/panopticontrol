@@ -168,6 +168,10 @@ void FileIndexApi::run(std::stop_token stop) {
         ScanOptions o;
         o.drive = options_.drive;
         if (options_.memory_headroom) o.max_index_bytes = options_.memory_headroom();
+        {
+            std::lock_guard lock(mutex_);
+            allowance_ = o.max_index_bytes == ~0ull ? 0 : o.max_index_bytes;
+        }
         auto last = Clock::now();
         outcome = scan_mft(*volume, o, stop, [&](const ScanProgress& p) {
             nlohmann::json st;
@@ -192,6 +196,7 @@ void FileIndexApi::run(std::stop_token stop) {
     {
         std::lock_guard lock(mutex_);
         stats_ = outcome.stats;
+        allowance_ = 0;
         seconds_ = std::chrono::duration<double>(Clock::now() - t0).count();
         finished_at_ = now_unix();
         if (outcome.index) {
@@ -206,6 +211,12 @@ void FileIndexApi::run(std::stop_token stop) {
         st = status_locked();
     }
     publish_(st);
+}
+
+std::uint64_t FileIndexApi::held_bytes() const {
+    std::lock_guard lock(mutex_);
+    if (index_) return index_->memory_bytes();
+    return state_ == "scanning" ? allowance_ : 0;
 }
 
 nlohmann::json FileIndexApi::handle(const std::string& method, const nlohmann::json& params) {

@@ -13,6 +13,7 @@ struct Usage {
     std::uint32_t handles = 0;         // open kernel handles (files, events, processes...)
     std::uint32_t threads = 0;
     std::uint64_t data_dir_bytes = 0;  // size of everything in the data folder
+    std::uint64_t file_index_bytes = 0;  // held by the file list (or set aside while it builds)
 };
 
 // The self-check's limits. Starting values; real numbers go in docs/BUDGET.md once measured.
@@ -20,6 +21,9 @@ struct Limits {
     // Soft limit, below the Job Object's hard 150 MB cap, so the app can stop cleanly
     // before Windows starts refusing memory.
     std::uint64_t max_private_bytes = 135ull * 1024 * 1024;
+    // The C: file list has its own allowance on top (a drive with ~2 million names needs
+    // ~150 MB). Memory the list holds is not counted against max_private_bytes, up to this.
+    std::uint64_t max_file_index_bytes = 200ull * 1024 * 1024;
     double max_cpu_percent = 5.0;            // sustained, see cpu_strikes_to_stop
     std::uint32_t max_handles = 2000;
     std::uint32_t max_threads = 32;

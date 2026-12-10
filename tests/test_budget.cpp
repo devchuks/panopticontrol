@@ -43,6 +43,22 @@ TEST(Budget, ExactlyAtTheLimitIsAllowed) {
     EXPECT_TRUE(find_violations(u, l).empty());
 }
 
+TEST(Budget, FileListHasItsOwnAllowance) {
+    const Limits l;
+    Usage u = calm();
+    u.file_index_bytes = 150 * mib;                  // a ~2 million name C: list
+    u.private_bytes = 40 * mib + u.file_index_bytes;  // 190 MB in all: fine
+    EXPECT_TRUE(find_violations(u, l).empty());
+
+    u.private_bytes = l.max_private_bytes + u.file_index_bytes + 1;  // the rest grew too much
+    ASSERT_EQ(find_violations(u, l).size(), 1u);
+    EXPECT_EQ(find_violations(u, l)[0].value, static_cast<double>(l.max_private_bytes + 1));
+
+    u.file_index_bytes = l.max_file_index_bytes + 100 * mib;  // only the allowance is excused
+    u.private_bytes = l.max_private_bytes + u.file_index_bytes;
+    EXPECT_EQ(find_violations(u, l).size(), 1u);
+}
+
 TEST(BudgetJudge, MemoryOverStopsAtOnce) {
     BudgetJudge judge;
     Usage u = calm();

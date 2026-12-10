@@ -1,5 +1,7 @@
 #include "core/budget.h"
 
+#include <algorithm>
+
 #include <cstdio>
 
 namespace pc {
@@ -42,8 +44,11 @@ std::string describe(const Violation& v) {
 
 std::vector<Violation> find_violations(const Usage& u, const Limits& l) {
     std::vector<Violation> out;
-    if (u.private_bytes > l.max_private_bytes) {
-        out.push_back({Resource::memory, static_cast<double>(u.private_bytes),
+    // The file list's memory (up to its allowance) is judged by its own limit, not this one.
+    const std::uint64_t list = std::min(u.file_index_bytes, l.max_file_index_bytes);
+    const std::uint64_t rest = u.private_bytes > list ? u.private_bytes - list : 0;
+    if (rest > l.max_private_bytes) {
+        out.push_back({Resource::memory, static_cast<double>(rest),
                        static_cast<double>(l.max_private_bytes)});
     }
     if (u.cpu_percent > l.max_cpu_percent) {

@@ -44,7 +44,7 @@ constexpr std::uint64_t mib = 1024ull * 1024ull;
 
 // Hard limits enforced by Windows (Job Object). Starting values, see docs/BUDGET.md.
 constexpr pc::platform::JobLimits job_limits{
-    150 * mib,  // private memory
+    350 * mib,  // private memory: 150 MB for the app + 200 MB allowance for the C: file list
     20,         // % of the whole machine's CPU: room for heavy jobs later, but no runaway loop
     true,       // below-normal priority
 };
@@ -180,13 +180,35 @@ struct Options {
     bool index_once = false;  // --index: build the C: file list once, print timings, exit
 };
 
-// How much memory the file list may take: the self-check's soft limit, minus what the service
-// already uses, minus a margin for everything else.
+// Memory the C: file list holds right now, for the self-check: its own allowance
+// (Limits::max_file_index_bytes) is judged apart from the rest of the service. Whoever owns the
+// list sets the source and clears it before the list goes away.
+class FileListMemory {
+public:
+    void set(std::function<std::uint64_t()> source) {
+        std::lock_guard lock(mutex_);
+        source_ = std::move(source);
+    }
+    std::uint64_t operator()() const {
+        std::lock_guard lock(mutex_);
+        return source_ ? source_() : 0;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::function<std::uint64_t()> source_;
+};
+FileListMemory file_list_memory;
+
+// Clears file_list_memory when the owner's scope ends, however it ends.
+struct ClearFileListMemory {
+    ~ClearFileListMemory() { file_list_memory.set({}); }
+};
+
+// How much memory the file list may take: its own allowance (Limits::max_file_index_bytes),
+// separate from the rest of the service's 135 MB.
 std::uint64_t index_headroom() {
-    const std::uint64_t limit = pc::Limits{}.max_private_bytes;
-    const std::uint64_t used = pc::platform::sample_own_process().private_bytes;
-    const std::uint64_t margin = 15 * mib;
-    return used + margin >= limit ? 0 : limit - used - margin;
+    return pc::Limits{}.max_file_index_bytes;
 }
 
 // One-shot benchmark for docs/BUDGET.md: scan C:, then time some searches.
@@ -197,6 +219,8 @@ void index_once(pc::RotatingLog& log) {
     ScanOptions options;
     options.max_index_bytes = index_headroom();
     std::printf("Reading the C: file table (read-only)...\n");
+    ClearFileListMemory clear_on_exit;
+    file_list_memory.set([allowance = options.max_index_bytes] { return allowance; });
     const auto before = platform::sample_own_process().private_bytes;
     int shown = -1;
     auto out = scan_mft(volume, options, {}, [&shown](const ScanProgress& p) {
@@ -212,6 +236,7 @@ void index_once(pc::RotatingLog& log) {
                 static_cast<unsigned long long>(counted.slots), static_cast<unsigned long long>(counted.names),
                 counted.name_bytes / 1048576.0, static_cast<unsigned long long>(counted.folders),
                 out.stats.peak_estimate / 1048576.0, options.max_index_bytes / 1048576.0);
+    if (out.index) file_list_memory.set([bytes = out.index->memory_bytes()] { return std::uint64_t{bytes}; });
     if (!out.index) {
         std::printf("Failed: %s\n", out.error.c_str());
         log.warn("index: " + out.error);
@@ -333,6 +358,8 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 hub_for_index->publish(ipc::FileIndexApi::topic, st);
             }
         });
+    file_list_memory.set([&index_api] { return index_api.held_bytes(); });
+    ClearFileListMemory clear_file_list_memory;  // destroyed before index_api
     std::vector<std::string> methods{"system_info", "process_history", "status", "refresh"};
     methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
 
@@ -470,6 +497,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         }
         stop.wait_for(5s);
     }
+    file_list_memory.set({});     // before index_api goes away
     index_api.cancel_and_wait();  // a scan in progress stops at its next read
     {
         std::lock_guard lock(hub_for_index_mutex);
@@ -527,12 +555,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
             cleanup_done.request(0);
             return exit_code::limits_failed;
         }
-        log.info(std::string("limits on: memory 150 MB, cpu ") +
+        log.info(std::string("limits on: memory 350 MB (150 + 200 for the file list), cpu ") +
                  (job.cpu_capped ? "20%" : "not capped") + ", below-normal priority");
 #endif
 
         SelfCheck self_check(
-            make_process_sampler(data), BudgetJudge{}, self_check_interval,
+            make_process_sampler(data, [] { return file_list_memory(); }), BudgetJudge{}, self_check_interval,
             [&](const Verdict&) { stop.request(exit_code::over_budget); }, log);
         self_check.start();
 

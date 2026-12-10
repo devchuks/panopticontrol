@@ -56,6 +56,10 @@ public:
     // For tests and the console benchmark: the finished list, if any.
     std::shared_ptr<const FileIndex> current() const;
 
+    // Memory the file list holds: its size when ready, its whole allowance while building
+    // (the build's peak is not known until the count is done), 0 otherwise. For the self-check.
+    std::uint64_t held_bytes() const;
+
 private:
     nlohmann::json start();
     void run(std::stop_token stop);
@@ -68,6 +72,7 @@ private:
     std::function<void(const nlohmann::json&)> publish_;
 
     mutable std::mutex mutex_;
+    std::uint64_t allowance_ = 0;  // set aside while scanning
     std::string state_ = "empty";  // empty, scanning, ready, failed, cancelled
     std::shared_ptr<const FileIndex> index_;
     ScanProgress progress_;

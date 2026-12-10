@@ -52,6 +52,8 @@ private:
 
 // The real sampler: this process's memory, CPU %, handles and threads, plus the data folder size.
 // CPU % is measured between one call and the next, so the first reading is 0.
-SelfCheck::Sampler make_process_sampler(const DataDir& data_dir);
+// file_index_bytes: memory the file list holds now (optional; see Limits::max_file_index_bytes).
+SelfCheck::Sampler make_process_sampler(const DataDir& data_dir,
+                                       std::function<std::uint64_t()> file_index_bytes = {});
 
 }  // namespace pc
