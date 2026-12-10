@@ -37,6 +37,7 @@ add_library(panopticore STATIC
   src/core/process_monitor.cpp
   src/core/history_store.cpp
   src/core/sqlite_file_limit.cpp
+  src/core/mft_parser.cpp
   src/ipc/protocol.cpp
   src/ipc/hub.cpp
   src/ipc/payloads.cpp
