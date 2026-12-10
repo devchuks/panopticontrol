@@ -337,7 +337,8 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 }
                 const bool processes_wanted = hub.has_subscribers("processes");
                 if (processes_wanted) {
-                    hub.publish("processes", ipc::processes_to_json(process_result));
+                    const auto& gpu = result.current.process_gpus;
+                    hub.publish("processes", ipc::processes_to_json(process_result, gpu ? &*gpu : nullptr));
                 }
                 {
                     auto status_json = refresh_status();

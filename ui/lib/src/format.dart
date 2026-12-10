@@ -37,3 +37,23 @@ String formatTime(DateTime t) {
   String two(int n) => n.toString().padLeft(2, '0');
   return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
 }
+
+/// Short column/card names for the PC's graphics chips: "GPU" if there is one, otherwise the maker
+/// ("NVIDIA", "AMD", "Intel"), numbered if two share a maker.
+List<String> gpuLabels(List<String> names) {
+  if (names.length == 1) return const ['GPU'];
+  String maker(String name) {
+    final n = name.toUpperCase();
+    if (n.contains('NVIDIA')) return 'NVIDIA';
+    if (n.contains('AMD') || n.contains('RADEON')) return 'AMD';
+    if (n.contains('INTEL')) return 'Intel';
+    return name.split(' ').first;
+  }
+
+  final makers = names.map(maker).toList();
+  final seen = <String, int>{};
+  return [
+    for (final m in makers)
+      makers.where((x) => x == m).length > 1 ? '$m ${seen[m] = (seen[m] ?? 0) + 1}' : m,
+  ];
+}

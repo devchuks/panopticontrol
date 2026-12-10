@@ -35,6 +35,7 @@ struct Reading {
     std::optional<double> receive_bytes_per_second;
     std::optional<double> send_bytes_per_second;
     std::vector<GpuReading> gpus;
+    std::optional<ProcessGpuUse> process_gpus;  // published with the process list, not here
 };
 
 struct PollResult {

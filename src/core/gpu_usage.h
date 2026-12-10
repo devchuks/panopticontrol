@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
@@ -19,6 +20,11 @@ std::optional<std::string> gpu_adapter_key(std::string_view instance);
 // Manager shows it: each engine's use is summed over processes, and an adapter is as busy as its
 // busiest engine (3D, copy, video decode...). Capped at 100. Names without an adapter are skipped.
 std::map<std::string, double> gpu_usage_by_adapter(
+    const std::vector<std::pair<std::string, double>>& engine_values);
+
+// The same, per process: pid -> adapter key -> busiest engine %, from the "pid_N_..." instances.
+// This is Task Manager's per-process "GPU" column, split by graphics chip.
+std::map<std::uint32_t, std::map<std::string, double>> gpu_usage_by_process(
     const std::vector<std::pair<std::string, double>>& engine_values);
 
 }  // namespace pc

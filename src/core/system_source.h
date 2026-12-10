@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +35,13 @@ struct GpuReading {
     std::uint64_t dedicated_total = 0;
 };
 
+// How much of each GPU every process uses (busy %, Task Manager's way), one value per adapter in
+// the same order as RawReadings::gpus. Processes without an entry use none.
+struct ProcessGpuUse {
+    std::vector<std::string> adapters;
+    std::map<std::uint32_t, std::vector<double>> by_pid;
+};
+
 struct RawReadings {
     std::chrono::steady_clock::time_point captured_at;
     std::chrono::system_clock::time_point wall_time;
@@ -43,6 +51,7 @@ struct RawReadings {
     // Empty if there are no active adapters or enumeration failed.
     std::vector<AdapterCounters> adapters;
     std::vector<GpuReading> gpus;
+    std::optional<ProcessGpuUse> process_gpus;  // empty if the GPU counters aren't available
 };
 
 struct SystemInfo {

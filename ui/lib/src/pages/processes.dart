@@ -1,5 +1,6 @@
 // Processes, as in the mock-up: filter box with "N shown · M total", a table with
-// Name / CPU / RAM / Disk / Network / Publisher, and a warning card for unsigned programs.
+// Name / CPU / GPU (one column per graphics chip) / RAM / Disk / Network / Publisher, and a warning
+// card for unsigned programs running from risky folders (Downloads, Temp...), which can be closed.
 // Also from the UI plan: tree view and a details card. View only; actions come in batch 9.
 // The table is virtualised (fixed row height): only the rows on screen are built.
 
@@ -11,7 +12,7 @@ import '../service.dart';
 import '../theme.dart';
 import '../widgets.dart';
 
-enum _Sort { tree, name, cpu, memory, publisher }
+enum _Sort { tree, name, cpu, gpu, memory, publisher }
 
 class ProcessesPage extends StatefulWidget {
   const ProcessesPage({super.key, required this.service, this.icons});
@@ -28,8 +29,12 @@ class _ProcessesPageState extends State<ProcessesPage> {
   bool _descending = true;
   (int, int)? _selected; // (pid, started): a reused PID is a different process
 
-  // Column shares from the mock-up: 34% / 12% / 15% / 13% / 13% / 13%.
-  static const _flex = [34, 12, 15, 13, 13, 13];
+  int _gpu = 0; // which GPU column, when sorting by GPU
+
+  // Column shares: the mock-up's (34 / 12 / 15 / 13 / 13 / 13), narrowed to fit one GPU column per chip.
+  static List<int> _flexFor(int gpus) => [gpus == 0 ? 34 : 30, 9, for (var i = 0; i < gpus; i++) 9, 12, 10, 10, 13];
+  List<int> _flex = _flexFor(0);
+  List<String> _gpuNames() => ((widget.service.processes?['gpus'] as List?) ?? const []).cast<String>();
 
   ProcessIcons get _icons => widget.icons ?? ProcessIcons.shared;
 
@@ -56,21 +61,30 @@ class _ProcessesPageState extends State<ProcessesPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final saved = PageStorage.maybeOf(context)?.readState(context, identifier: _sortKey);
-    if (saved is (_Sort, bool)) {
+    if (saved is (_Sort, bool, int)) {
       _sort = saved.$1;
       _descending = saved.$2;
+      _gpu = saved.$3;
     }
   }
 
-  void _setSort(_Sort sort, bool descending) {
+  void _setSort(_Sort sort, bool descending, [int gpu = 0]) {
     setState(() {
       _sort = sort;
       _descending = descending;
+      _gpu = gpu;
     });
-    PageStorage.maybeOf(context)?.writeState(context, (sort, descending), identifier: _sortKey);
+    PageStorage.maybeOf(context)?.writeState(context, (sort, descending, gpu), identifier: _sortKey);
   }
 
-  void _sortBy(_Sort s) => _sort == s ? _setSort(s, !_descending) : _setSort(s, s != _Sort.name);
+  void _sortBy(_Sort s, [int gpu = 0]) => _sort == s && _gpu == gpu
+      ? _setSort(s, !_descending, gpu)
+      : _setSort(s, s != _Sort.name, gpu);
+
+  static num? _gpuOf(Json p, int i) {
+    final list = p['gpu_percent'] as List?;
+    return list == null || i >= list.length ? null : list[i] as num?;
+  }
 
   List<Json> _all() => ((widget.service.processes?['processes'] as List?) ?? const []).cast<Map<String, dynamic>>();
 
@@ -83,6 +97,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
     int cmp(Json a, Json b) => switch (_sort) {
           _Sort.name => (a['name'] as String).toLowerCase().compareTo((b['name'] as String).toLowerCase()),
           _Sort.cpu => ((a['cpu_percent'] as num?) ?? -1).compareTo((b['cpu_percent'] as num?) ?? -1),
+          _Sort.gpu => (_gpuOf(a, _gpu) ?? -1).compareTo(_gpuOf(b, _gpu) ?? -1),
           _Sort.memory => ((a['ram_bytes'] as num?) ?? -1).compareTo((b['ram_bytes'] as num?) ?? -1),
           _Sort.publisher => (a['signature'] as String).compareTo(b['signature'] as String),
           _Sort.tree => 0,
@@ -91,7 +106,7 @@ class _ProcessesPageState extends State<ProcessesPage> {
     return rows;
   }
 
-  bool? _sorted(_Sort s) => _sort == s ? _descending : null;
+  bool? _sorted(_Sort s, [int gpu = 0]) => _sort == s && _gpu == gpu ? _descending : null;
 
   @override
   Widget build(BuildContext context) {
@@ -99,13 +114,20 @@ class _ProcessesPageState extends State<ProcessesPage> {
     if (!widget.service.offers('processes')) {
       return const PageNotBuilt(title: 'The process list', batch: 2, what: 'This service version does not offer it.');
     }
+    final gpuNames = _gpuNames();
+    final gpuLabelsNow = gpuLabels(gpuNames);
+    _flex = _flexFor(gpuNames.length);
+    if (_sort == _Sort.gpu && _gpu >= gpuNames.length) _sort = _Sort.cpu; // that GPU is gone
     final all = _all();
     final rows = _rows(all);
     Json? selected;
     for (final r in all) {
       if ((r['pid'], r['started']) == _selected) selected = r;
     }
-    final unsigned = all.where((r) => r['signature'] == 'unsigned').toList();
+    final unsigned = all
+        .where((r) => r['signature'] == 'unsigned' && riskyFolder(r['path'] as String? ?? ''))
+        .where((r) => !_dismissed.contains((r['path'] as String).toLowerCase()))
+        .toList();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
@@ -131,10 +153,13 @@ class _ProcessesPageState extends State<ProcessesPage> {
         TableHeader([
           TableColumn('Name', _flex[0], onTap: () => _sortBy(_Sort.name), sorted: _sorted(_Sort.name)),
           TableColumn('CPU', _flex[1], onTap: () => _sortBy(_Sort.cpu), sorted: _sorted(_Sort.cpu)),
-          TableColumn('RAM', _flex[2], onTap: () => _sortBy(_Sort.memory), sorted: _sorted(_Sort.memory)),
-          TableColumn('Disk', _flex[3]),
-          TableColumn('Network', _flex[4]),
-          TableColumn('Publisher', _flex[5], onTap: () => _sortBy(_Sort.publisher), sorted: _sorted(_Sort.publisher)),
+          for (final (i, label) in gpuLabelsNow.indexed)
+            TableColumn(label, _flex[2 + i], onTap: () => _sortBy(_Sort.gpu, i), sorted: _sorted(_Sort.gpu, i)),
+          TableColumn('RAM', _flex[2 + gpuNames.length], onTap: () => _sortBy(_Sort.memory), sorted: _sorted(_Sort.memory)),
+          TableColumn('Disk', _flex[3 + gpuNames.length]),
+          TableColumn('Network', _flex[4 + gpuNames.length]),
+          TableColumn('Publisher', _flex[5 + gpuNames.length],
+              onTap: () => _sortBy(_Sort.publisher), sorted: _sorted(_Sort.publisher)),
         ]),
         Expanded(
           child: widget.service.processes == null
@@ -156,7 +181,9 @@ class _ProcessesPageState extends State<ProcessesPage> {
         if (unsigned.isNotEmpty) ...[
           const SizedBox(height: 10),
           Panel(
-            child: Text.rich(TextSpan(style: smallStyle(context, color: p.text), children: [
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(
+                child: Text.rich(TextSpan(style: smallStyle(context, color: p.text), children: [
               WidgetSpan(
                   alignment: PlaceholderAlignment.middle,
                   child: Icon(Icons.warning_amber_outlined, size: 14, color: p.warningText)),
@@ -166,12 +193,28 @@ class _ProcessesPageState extends State<ProcessesPage> {
               TextSpan(
                   text: _unsignedDetail(all, unsigned.first),
                   style: TextStyle(color: p.textSecondary)),
-            ])),
+                ])),
+              ),
+              Tooltip(
+                message: 'Hide this until the window is closed',
+                child: InkWell(
+                  onTap: () => setState(() {
+                    for (final r in unsigned) {
+                      _dismissed.add((r['path'] as String).toLowerCase());
+                    }
+                  }),
+                  child: Icon(Icons.close, size: 16, color: p.textSecondary, semanticLabel: 'Close'),
+                ),
+              ),
+            ]),
           ),
         ],
       ]),
     );
   }
+
+  // Closed warnings, by path; kept while the window is open (not saved).
+  static final _dismissed = <String>{};
 
   String _unsignedDetail(List<Json> all, Json proc) {
     final started = fromFileTime(proc['started'] as num?);
@@ -203,12 +246,20 @@ class _ProcessesPageState extends State<ProcessesPage> {
         ),
         cellText(context, cpu == null ? '—' : '${cpu.toStringAsFixed(1)}%',
             color: (cpu ?? 0) > 10 ? p.warningText : null),
+        for (var i = 0; i < _flex.length - 6; i++) _gpuCell(context, _gpuOf(r, i)),
         cellText(context, formatBytes(r['ram_bytes'] as num?)),
         cellText(context, '—', color: p.textMuted),
         cellText(context, '—', color: p.textMuted),
         Align(alignment: Alignment.centerLeft, child: _publisher(context, r['signature'] as String)),
       ],
     );
+  }
+
+  Widget _gpuCell(BuildContext context, num? v) {
+    final p = context.palette;
+    if (v == null) return cellText(context, '—', color: p.textMuted);
+    return cellText(context, '${v.toStringAsFixed(v >= 10 || v == 0 ? 0 : 1)}%',
+        color: v == 0 ? p.textMuted : (v > 50 ? p.warningText : null));
   }
 
   // Only rows on screen are built, so only their icons are loaded.
@@ -257,6 +308,8 @@ class _ProcessesPageState extends State<ProcessesPage> {
           item('Parent', '${r['parent']}'),
           item('Started', started == null ? '—' : formatTime(started)),
           item('CPU', formatPercent(r['cpu_percent'] as num?, digits: 1)),
+          for (final (i, label) in gpuLabels(_gpuNames()).indexed)
+            item(label == 'GPU' ? 'GPU' : '$label GPU', formatPercent(_gpuOf(r, i), digits: 1)),
           item('RAM', formatBytes(r['ram_bytes'] as num?)),
         ]),
         item('Path', path.isEmpty ? 'not checked yet' : path),
@@ -264,4 +317,14 @@ class _ProcessesPageState extends State<ProcessesPage> {
       ]),
     );
   }
+}
+
+/// Folders where an unsigned program is worth a warning: places downloads, email attachments and
+/// installers' leftovers land, not where software is normally installed. Plenty of honest programs
+/// are unsigned (open-source tools, our own app), so unsigned alone only gets the quiet tag.
+bool riskyFolder(String path) {
+  final p = path.toLowerCase().replaceAll('/', r'\');
+  const risky = [r'\downloads\', r'\desktop\', r'\appdata\local\temp\', r'\windows\temp\',
+      r'\appdata\roaming\', r'\users\public\', r'\$recycle.bin\'];
+  return risky.any(p.contains);
 }

@@ -33,3 +33,18 @@ TEST(GpuUsage, CappedAtOneHundred) {
                                             {"pid_2_luid_0x0_0xa_phys_0_eng_0_engtype_3d", 70}});
     EXPECT_DOUBLE_EQ(busy.at("luid_0x0_0xa_phys_0"), 100);
 }
+
+TEST(GpuUsage, PerProcessPerAdapter) {
+    const auto busy = pc::gpu_usage_by_process({
+        {"pid_10_luid_0x0_0xa_phys_0_eng_0_engtype_3d", 20},
+        {"pid_10_luid_0x0_0xa_phys_0_eng_3_engtype_videodecode", 30},  // busiest engine wins
+        {"pid_10_luid_0x0_0xb_phys_0_eng_0_engtype_3d", 4},
+        {"pid_11_luid_0x0_0xb_phys_0_eng_0_engtype_3d", 0},
+        {"luid_0x0_0xa_phys_0", 50},     // not a per-process instance
+        {"pid_x_luid_0x0_0xa_phys_0_eng_0", 9},
+    });
+    ASSERT_EQ(busy.size(), 2u);
+    EXPECT_DOUBLE_EQ(busy.at(10).at("luid_0x0_0xa_phys_0"), 30);
+    EXPECT_DOUBLE_EQ(busy.at(10).at("luid_0x0_0xb_phys_0"), 4);
+    EXPECT_DOUBLE_EQ(busy.at(11).at("luid_0x0_0xb_phys_0"), 0);
+}

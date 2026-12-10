@@ -26,7 +26,9 @@ struct ServiceStatus {
 
 nlohmann::json to_json(const Reading& reading);
 nlohmann::json to_json(const SystemInfo& info);
-nlohmann::json processes_to_json(const ProcessPoll& poll);
+// `gpu` adds "gpus" (adapter names) and, per process, "gpu_percent" (one value per adapter);
+// without it they are null.
+nlohmann::json processes_to_json(const ProcessPoll& poll, const ProcessGpuUse* gpu = nullptr);
 nlohmann::json process_history_to_json(const std::vector<ProcessMinute>& minutes);
 nlohmann::json to_json(const ServiceStatus& status);
 

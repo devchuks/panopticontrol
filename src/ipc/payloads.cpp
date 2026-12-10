@@ -71,17 +71,24 @@ json to_json(const SystemInfo& info) {
                 {"audio", info.audio}};
 }
 
-json processes_to_json(const ProcessPoll& poll) {
+json processes_to_json(const ProcessPoll& poll, const ProcessGpuUse* gpu) {
     json rows = json::array();
+    const std::vector<double> idle = gpu ? std::vector<double>(gpu->adapters.size(), 0.0) : std::vector<double>{};
     for (const auto& row : poll.tree) {
         json j = usage_json(row);
+        if (gpu) {
+            const auto found = gpu->by_pid.find(row.id.pid);
+            j["gpu_percent"] = found == gpu->by_pid.end() ? idle : found->second;
+        } else {
+            j["gpu_percent"] = nullptr;
+        }
         j["parent"] = row.parent;
         j["depth"] = row.depth;
         j["signature"] = signature_name(row.signature.status);
         j["path"] = row.signature.path;
         rows.push_back(std::move(j));
     }
-    return json{{"processes", rows}};
+    return json{{"processes", rows}, {"gpus", gpu ? json(gpu->adapters) : json(nullptr)}};
 }
 
 json process_history_to_json(const std::vector<ProcessMinute>& minutes) {

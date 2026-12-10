@@ -81,21 +81,27 @@ void main() {
       'processes': [
         process(4, 'System', cpu: 0.5),
         process(100, 'explorer.exe', depth: 1, cpu: 3.0),
-        process(200, 'mystery.exe', depth: 1, cpu: 9.0, sig: 'unsigned'),
+        {...process(200, 'mystery.exe', depth: 1, cpu: 9.0, sig: 'unsigned'), 'path': r'C:\Users\me\Downloads\mystery.exe'},
+        process(300, 'tool.exe', depth: 1, cpu: 0.1, sig: 'unsigned'), // unsigned but installed normally
       ],
     });
     await tester.pump();
-    expect(find.text('3 shown · 3 total'), findsOneWidget);
+    expect(find.text('4 shown · 4 total'), findsOneWidget);
     // Default sort: CPU, highest first.
     final names = tester.widgetList<Text>(find.byType(Text)).map((w) => w.data).whereType<String>()
         .where((d) => d.endsWith('.exe')).toList();
     expect(names.first, 'mystery.exe');
-    expect(find.text('Unsigned'), findsOneWidget);
-    expect(find.textContaining('has no publisher signature', findRichText: true), findsOneWidget);
+    expect(find.text('Unsigned'), findsNWidgets(2)); // both tagged in the table
+    expect(find.textContaining('mystery.exe has no publisher signature.', findRichText: true), findsOneWidget);
+
+    // Closing the warning hides it (until the window is closed).
+    await tester.tap(find.byTooltip('Hide this until the window is closed'));
+    await tester.pump();
+    expect(find.textContaining('has no publisher signature', findRichText: true), findsNothing);
 
     await tester.enterText(find.byType(TextField), 'explo');
     await tester.pump();
-    expect(find.text('1 shown · 3 total'), findsOneWidget);
+    expect(find.text('1 shown · 4 total'), findsOneWidget);
 
     await tester.tap(find.text('explorer.exe'));
     await tester.pump();
@@ -205,5 +211,35 @@ void main() {
     final context = tester.element(find.byType(Shell));
     expect(context.palette.font, 'JetBrains Mono');
     expect(find.text('THEME'), findsOneWidget); // Terminal shows labels in capitals
+  });
+
+  testWidgets('processes page: one GPU column per graphics chip, sortable', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome();
+    await tester.tap(find.text('Processes'));
+    await tester.pump();
+    Json proc(int pid, String name, List<double> gpu) => {...process(pid, name, cpu: 1.0), 'gpu_percent': gpu};
+    t.event('processes', {
+      'gpus': ['Example NVIDIA chip', 'Example AMD chip'],
+      'processes': [proc(1, 'game.exe', [62.0, 0.0]), proc(2, 'browser.exe', [3.0, 8.0])],
+    });
+    await tester.pump();
+    expect(find.text('NVIDIA'), findsOneWidget);
+    expect(find.text('AMD'), findsOneWidget);
+    expect(find.text('62%'), findsOneWidget);
+    List<String> names() => tester.widgetList<Text>(find.byType(Text)).map((w) => w.data).whereType<String>()
+        .where((d) => d.endsWith('.exe')).toList();
+    await tester.tap(find.text('AMD'));
+    await tester.pump();
+    expect(names(), ['browser.exe', 'game.exe']); // most AMD use first
+
+    // A PC with only one chip gets a single "GPU" column.
+    t.event('processes', {
+      'gpus': ['Example integrated graphics'],
+      'processes': [proc(1, 'game.exe', [5.0])],
+    }, seq: 2);
+    await tester.pump();
+    expect(find.text('GPU'), findsOneWidget);
+    expect(find.text('NVIDIA'), findsNothing);
   });
 }

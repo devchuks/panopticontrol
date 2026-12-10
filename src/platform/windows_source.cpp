@@ -261,7 +261,10 @@ struct WindowsSource::Gpus {
         return out;
     }
 
+    std::optional<ProcessGpuUse> per_process;  // filled by sample()
+
     std::vector<GpuReading> sample() {
+        per_process.reset();
         std::vector<GpuReading> out;
         out.reserve(adapters.size());
         for (const auto& a : adapters) {
@@ -273,6 +276,24 @@ struct WindowsSource::Gpus {
         const auto engines = values(engine);
         const auto busy = gpu_usage_by_adapter(engines);
         const auto used = values(memory);
+        if (!engines.empty()) {
+            ProcessGpuUse use;
+            for (const auto& a : adapters) {
+                use.adapters.push_back(a.name);
+            }
+            for (const auto& [pid, by_adapter] : gpu_usage_by_process(engines)) {
+                std::vector<double> row(adapters.size(), 0.0);
+                for (const auto& [key, value] : by_adapter) {
+                    for (std::size_t i = 0; i < adapters.size(); ++i) {
+                        if (key.rfind(adapters[i].luid, 0) == 0) {
+                            row[i] = std::max(row[i], value);
+                        }
+                    }
+                }
+                use.by_pid.emplace(pid, std::move(row));
+            }
+            per_process = std::move(use);
+        }
         for (std::size_t i = 0; i < adapters.size(); ++i) {
             const auto& luid = adapters[i].luid;
             if (!engines.empty()) {
@@ -298,8 +319,10 @@ WindowsSource::WindowsSource() : gpus_(std::make_unique<Gpus>()) {}
 WindowsSource::~WindowsSource() = default;
 
 RawReadings WindowsSource::sample() {
-    return {std::chrono::steady_clock::now(), std::chrono::system_clock::now(),
-            cpu_times(), memory(), battery(), adapter_counters(), gpus_->sample()};
+    RawReadings raw{std::chrono::steady_clock::now(), std::chrono::system_clock::now(),
+                    cpu_times(), memory(), battery(), adapter_counters(), gpus_->sample()};
+    raw.process_gpus = std::move(gpus_->per_process);
+    return raw;
 }
 
 SystemInfo WindowsSource::system_info() {

@@ -34,6 +34,22 @@ TEST(Payloads, ProcessTreeKeepsShape) {
     EXPECT_EQ(p["depth"], 1);
     EXPECT_EQ(p["signature"], "signed");
     EXPECT_TRUE(p["ram_bytes"].is_null());
+    EXPECT_TRUE(p["gpu_percent"].is_null());  // no GPU data given
+    EXPECT_TRUE(j["gpus"].is_null());
+}
+
+TEST(Payloads, GpuColumnsPerAdapter) {
+    ProcessPoll poll;
+    ProcessRow busy;
+    busy.id = {42, 1};
+    ProcessRow idle;
+    idle.id = {43, 1};
+    poll.tree = {busy, idle};
+    ProcessGpuUse gpu{{"GPU A", "GPU B"}, {{42, {12.5, 0.0}}}};
+    const auto j = ipc::processes_to_json(poll, &gpu);
+    EXPECT_EQ(j["gpus"], nlohmann::json({"GPU A", "GPU B"}));
+    EXPECT_EQ(j["processes"][0]["gpu_percent"], nlohmann::json({12.5, 0.0}));
+    EXPECT_EQ(j["processes"][1]["gpu_percent"], nlohmann::json({0.0, 0.0}));  // no entry = none used
 }
 
 TEST(Payloads, NonAsciiNamesSurvive) {

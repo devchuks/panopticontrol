@@ -37,6 +37,7 @@ PollResult ReadingLoop::poll() {
     reading.memory = raw.memory;
     reading.battery_percent = raw.battery_percent;
     reading.gpus = raw.gpus;
+    reading.process_gpus = raw.process_gpus;
 
     const double elapsed = previous_ ? std::chrono::duration<double>(
                                           raw.captured_at - previous_->captured_at).count()

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string>
 
 namespace pc {
 namespace {
@@ -30,6 +31,40 @@ std::optional<std::string> gpu_adapter_key(std::string_view instance) {
         return std::nullopt;
     }
     return std::string(instance.substr(luid, end - luid));
+}
+
+std::map<std::uint32_t, std::map<std::string, double>> gpu_usage_by_process(
+    const std::vector<std::pair<std::string, double>>& engine_values) {
+    // pid -> adapter -> engine -> summed use (normally one instance each)
+    std::map<std::uint32_t, std::map<std::string, std::map<std::string, double>>> engines;
+    for (const auto& [name, value] : engine_values) {
+        if (name.rfind("pid_", 0) != 0) {
+            continue;
+        }
+        const auto pid_end = digits_end(name, 4);
+        const auto adapter = gpu_adapter_key(name);
+        const auto eng = name.find("_eng_");
+        if (pid_end == 4 || pid_end - 4 > 9 || !adapter || eng == std::string::npos) {
+            continue;
+        }
+        const auto eng_end = digits_end(name, eng + 5);
+        if (eng_end == eng + 5) {
+            continue;
+        }
+        const auto pid = static_cast<std::uint32_t>(std::stoul(name.substr(4, pid_end - 4)));
+        engines[pid][*adapter][name.substr(eng + 5, eng_end - eng - 5)] += std::max(0.0, value);
+    }
+    std::map<std::uint32_t, std::map<std::string, double>> busy;
+    for (const auto& [pid, adapters] : engines) {
+        for (const auto& [adapter, by_engine] : adapters) {
+            double top = 0;
+            for (const auto& [engine, value] : by_engine) {
+                top = std::max(top, value);
+            }
+            busy[pid][adapter] = std::min(top, 100.0);
+        }
+    }
+    return busy;
 }
 
 std::map<std::string, double> gpu_usage_by_adapter(

@@ -130,14 +130,6 @@ class _GpusCard extends StatelessWidget {
   const _GpusCard({required this.service});
   final ServiceConnection service;
 
-  static String _short(String name) {
-    final n = name.toUpperCase();
-    if (n.contains('NVIDIA')) return 'NVIDIA';
-    if (n.contains('AMD') || n.contains('RADEON')) return 'AMD';
-    if (n.contains('INTEL')) return 'Intel';
-    return name.split(' ').first;
-  }
-
   @override
   Widget build(BuildContext context) {
     final gpus = ((service.readings?['gpus'] as List?) ?? const []).cast<Map>();
@@ -155,8 +147,9 @@ class _GpusCard extends StatelessWidget {
       if (((g['usage_percent'] as num?) ?? -1) > ((busiest['usage_percent'] as num?) ?? -1)) busiest = g;
     }
     final top = busiest['usage_percent'] as num?;
+    final labels = gpuLabels([for (final g in gpus) g['name'] as String]);
     final parts = [
-      for (final g in gpus) '${_short(g['name'] as String)} ${formatPercent(g['usage_percent'] as num?)}',
+      for (final (i, g) in gpus.indexed) '${labels[i]} ${formatPercent(g['usage_percent'] as num?)}',
     ];
     return MetricCard(
       label: gpus.length == 1 ? 'GPU' : 'GPUs',
