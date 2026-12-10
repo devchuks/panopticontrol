@@ -1,6 +1,4 @@
-// panopticontrol-service: batch 0 skeleton. Takes the single-instance lock, puts itself under
-// its resource limits, prepares the data folder, runs the self-check, and waits for Ctrl+C.
-// No PC features yet. It is a normal program you start and close yourself (not a Windows service).
+// Console collector. Set resource limits before starting the self-check and readings.
 
 #include "core/budget.h"
 #include "core/exit_codes.h"
@@ -16,6 +14,16 @@
 #include <new>
 #include <string>
 
+#ifdef _WIN32
+#include "core/history_store.h"
+#include "core/thread_pool.h"
+#include "platform/windows_source.h"
+
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#endif
+
 namespace {
 
 constexpr std::uint64_t mib = 1024ull * 1024ull;
@@ -28,6 +36,112 @@ constexpr pc::platform::JobLimits job_limits{
 };
 
 constexpr auto self_check_interval = std::chrono::seconds(60);
+
+#ifdef _WIN32
+
+std::string format_value(std::optional<double> value, const char* units) {
+    if (!value) {
+        return "unavailable";
+    }
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(1) << *value << units;
+    return text.str();
+}
+
+void print_system_info(const pc::SystemInfo& info) {
+    constexpr double gib = 1024.0 * 1024 * 1024;
+    std::printf("CPU %s (%u logical CPUs)\n", info.cpu.empty() ? "unavailable" : info.cpu.c_str(),
+                info.logical_cpus);
+    if (info.memory) {
+        std::printf("Usable RAM %.2f GiB\n", static_cast<double>(info.memory->total) / gib);
+    }
+    std::printf("BIOS %s\n", info.bios.empty() ? "unavailable" : info.bios.c_str());
+    const auto print_devices = [](const char* label, const std::vector<std::string>& names) {
+        for (const auto& name : names) {
+            std::printf("%s %s\n", label, name.c_str());
+        }
+    };
+    print_devices("Graphics", info.graphics);
+    print_devices("Display", info.displays);
+    print_devices("Audio", info.audio);
+}
+
+void print_reading(const pc::Reading& reading) {
+    std::optional<double> memory_percent;
+    if (reading.memory) {
+        memory_percent = 100.0 * static_cast<double>(reading.memory->used) /
+                         static_cast<double>(reading.memory->total);
+    }
+    std::printf("CPU %s | Memory %s | Battery %s | Network down %s, up %s\n",
+                format_value(reading.cpu_percent, "%").c_str(),
+                format_value(memory_percent, "%").c_str(),
+                format_value(reading.battery_percent, "%").c_str(),
+                format_value(reading.receive_bytes_per_second, " B/s").c_str(),
+                format_value(reading.send_bytes_per_second, " B/s").c_str());
+    for (const auto& adapter : reading.adapters) {
+        std::printf("  %s down %s, up %s\n", adapter.name.c_str(),
+                    format_value(adapter.receive_bytes_per_second, " B/s").c_str(),
+                    format_value(adapter.send_bytes_per_second, " B/s").c_str());
+    }
+    std::fflush(stdout);
+}
+
+void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log) {
+    using namespace pc;
+    using namespace std::chrono_literals;
+    WindowsSource source;
+    ReadingLoop readings(source);
+    std::unique_ptr<HistoryStore> history;
+    const auto history_unavailable = [&](const std::runtime_error& error) {
+        log.warn(std::string("history unavailable: ") + error.what());
+        std::fprintf(stderr, "History unavailable: %s\n", error.what());
+    };
+    try {
+        history = std::make_unique<HistoryStore>(data.root() / "history.sqlite3");
+    } catch (const std::runtime_error& error) {
+        history_unavailable(error);
+    }
+
+    const auto save = [&](const std::optional<MinuteBucket>& bucket) {
+        if (!history || !bucket) {
+            return;
+        }
+        try {
+            history->append(*bucket);
+            const auto now = std::chrono::floor<std::chrono::seconds>(
+                std::chrono::system_clock::now()).time_since_epoch().count();
+            history->maintain(now);
+        } catch (const std::runtime_error& error) {
+            history_unavailable(error);
+            history.reset();
+        }
+    };
+
+    print_system_info(source.system_info());
+    ThreadPool pool(4, 8);
+    std::optional<std::future<void>> pending;
+    while (!stop.requested()) {
+        if (pending && pending->wait_for(0s) == std::future_status::ready) {
+            pending->get();
+            pending.reset();
+        }
+        if (!pending) {
+            pending = pool.try_submit([&] {
+                const auto result = readings.poll();
+                print_reading(result.current);
+                save(result.completed);
+            });
+        }
+        stop.wait_for(5s);
+    }
+    pool.close();
+    if (pending) {
+        pending->get();
+    }
+    save(readings.flush());
+}
+
+#endif
 
 }  // namespace
 
@@ -80,6 +194,9 @@ int main() {
         std::printf("Panopticontrol is running (data folder: %s). Press Ctrl+C to stop.\n",
                     data.root().string().c_str());
 
+#ifdef _WIN32
+        collect_readings(data, stop, log);
+#endif
         code = stop.wait();
         self_check.stop();
         log.info("stopped with exit code " + std::to_string(code));

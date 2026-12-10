@@ -9,6 +9,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(PANOPTICONTROL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(PANOPTICONTROL_BUILD_TESTS "Build the tests" ON)
 
+include(cmake/SQLite.cmake)
+
 # Warning flags, shared by every target we own (not by third-party code).
 add_library(panopticontrol_warnings INTERFACE)
 if(MSVC)
@@ -29,9 +31,14 @@ add_library(panopticore STATIC
   src/core/log.cpp
   src/core/budget.cpp
   src/core/self_check.cpp
+  src/core/thread_pool.cpp
+  src/core/reading_loop.cpp
+  src/core/history_store.cpp
+  src/core/sqlite_file_limit.cpp
 )
 if(WIN32)
-  target_sources(panopticore PRIVATE src/platform/platform_win.cpp)
+  target_sources(panopticore PRIVATE src/platform/platform_win.cpp src/platform/windows_source.cpp)
+  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi user32 winmm)
   # Windows 10+ APIs, no min/max macros, no rarely used headers.
   target_compile_definitions(panopticore PUBLIC
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
@@ -40,7 +47,8 @@ else()
 endif()
 target_include_directories(panopticore PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(panopticore PUBLIC Threads::Threads PRIVATE panopticontrol_warnings)
+target_link_libraries(panopticore PUBLIC Threads::Threads
+  PRIVATE panopticontrol_warnings panopticontrol_sqlite)
 
 add_executable(panopticontrol-service src/service/main.cpp)
 target_link_libraries(panopticontrol-service PRIVATE panopticore panopticontrol_warnings)
