@@ -136,7 +136,7 @@ void main() {
             {'key': k, 'size': gb * (1 << 30), 'allocated': gb * (1 << 30), 'files': 1000},
         ], 'extensions': []},
       };
-      for (var round = 0; round < 3; round++) {
+      for (var round = 0; round < 4; round++) {
         for (final r in t.ofType('request')) {
           final data = samples[r['method']];
           if (data == null || r['answered'] == true) continue;
@@ -144,6 +144,12 @@ void main() {
           t.receive({'type': 'response', 'id': r['id'], 'ok': true, 'data': data});
         }
         await tester.pump();
+        if (page == 'Search' && round == 0) {
+          await tester.enterText(find.byType(TextField).first, 'holiday');
+          await tester.pump();
+          await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+          await tester.pump();
+        }
       }
       await tester.pump();
       await tester.pump();
