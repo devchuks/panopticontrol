@@ -75,6 +75,8 @@ public:
     void add_events(const std::vector<FileEvent>& events);
     // Biggest change first; only changes of at least min_bytes either way.
     std::vector<FileEvent> events(std::int64_t since, std::size_t limit, std::uint64_t min_bytes = 0) const;
+    std::vector<FileEvent> events_in_range(std::int64_t from, std::int64_t to, std::size_t limit,
+                                           std::uint64_t min_bytes = 0) const;
 
     void watch(const std::string& path, std::uint64_t alert_bytes, std::int64_t now);
     bool unwatch(const std::string& path);

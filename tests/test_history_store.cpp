@@ -6,6 +6,9 @@
 #include <filesystem>
 #include <stdexcept>
 
+using nlohmann::json;
+
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -24,6 +27,10 @@ struct HistoryTest : testing::Test {
 
 constexpr std::int64_t day = 86400;
 
+pc::HealthEvent fake_event(const std::string& key, std::int64_t at) {
+    return {at, key, "error", "Fixture Provider", 42, "Local fixture", {}, json::object()};
+}
+
 pc::MinuteBucket cpu_minute(const std::int64_t at, const double sum, const std::int64_t count) {
     pc::MinuteBucket bucket{at, {}};
     bucket.metrics[pc::metric_index(pc::Metric::cpu)] = {sum, count};
@@ -31,6 +38,61 @@ pc::MinuteBucket cpu_minute(const std::int64_t at, const double sum, const std::
 }
 
 }  // namespace
+
+TEST_F(HistoryTest, HealthReplayKeepsOneEventAndPersistsItsSourcePosition) {
+    {
+        pc::HistoryStore history(path());
+        history.append(cpu_minute(120, 99, 9));
+        history.import_health({"system", "ready", 200, "first", json::array(), {fake_event("a", 120)}});
+        history.import_health({"system", "ready", 210, "second", std::nullopt,
+                               {fake_event("a", 120), fake_event("b", 120)}});
+        history.import_health({"system", "unavailable", 215, std::nullopt, std::nullopt, {}});
+    }
+    pc::HistoryStore history(path());
+    const auto source = history.health_source("system");
+    EXPECT_EQ(source.cursor, "second");
+    EXPECT_EQ(source.state, "unavailable");
+    EXPECT_EQ(source.observed_at, 210);
+    EXPECT_EQ(source.data, json::array());
+
+    const auto page = history.health_events(0, 300, "", std::nullopt, 1);
+    ASSERT_TRUE(page.next);
+    ASSERT_EQ(page.records.size(), 1u);
+    EXPECT_EQ(page.records[0].event.key, "b");
+    const auto next = history.health_events(0, 300, "", page.next, 1);
+    ASSERT_EQ(next.records.size(), 1u);
+    EXPECT_EQ(next.records[0].event.key, "a");
+    EXPECT_FALSE(next.next);
+    EXPECT_EQ(history.read(pc::HistoryResolution::minute, 120, pc::Metric::cpu)->sum, 99);
+}
+
+TEST_F(HistoryTest, BookmarkSurvivesExpiryAndCanBeRetried) {
+    std::int64_t id = 0;
+    {
+        pc::HistoryStore history(path());
+        id = history.save_health_bookmark(200, "slowdown", "client-1").id;
+        history.import_health({"system", "ready", 300, "first", std::nullopt, {fake_event("old", 100)}});
+    }
+    pc::HistoryStore history(path());
+    EXPECT_EQ(history.save_health_bookmark(300, "retry", "client-1").id, id);
+    const auto later = pc::health_retention_seconds + 400;
+    history.import_health({"system", "ready", later, "latest", std::nullopt, {}});
+    const auto page = history.health_events(0, 500, "", std::nullopt, 100);
+    ASSERT_EQ(page.records.size(), 1u);
+    EXPECT_EQ(page.records[0].event.kind, "bookmark");
+    EXPECT_EQ(page.records[0].event.detail, "slowdown");
+}
+
+TEST_F(HistoryTest, InvalidHealthBatchCannotAdvanceCursorOrLeaveHalfItsRows) {
+    pc::HistoryStore history(path());
+    history.import_health({"system", "ready", 200, "first", std::nullopt, {fake_event("first", 200)}});
+    auto invalid = fake_event("invalid", 220);
+    invalid.kind = "not-a-kind";
+    EXPECT_THROW(history.import_health({"system", "ready", 220, "later", std::nullopt,
+                                        {fake_event("new", 220), invalid}}), std::invalid_argument);
+    EXPECT_EQ(history.health_source("system").cursor, "first");
+    EXPECT_EQ(history.health_counts(0, 300).at("error"), 1);
+}
 
 TEST_F(HistoryTest, RollupsWeightSamplesAtBothLevelsAndPreserveMissingMetrics) {
     pc::HistoryStore history(path());
