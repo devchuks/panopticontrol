@@ -9,6 +9,7 @@
 #include <dxgi.h>
 #include <iphlpapi.h>
 #include <mmsystem.h>
+#include <objbase.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wrl/client.h>
@@ -92,7 +93,9 @@ std::vector<AdapterCounters> adapter_counters() {
         if (adapters.size() >= max_adapters) {
             return {};  // A truncated adapter list would understate the total.
         }
-        adapters.push_back({row.InterfaceLuid.Value, utf8(row.Alias), row.InOctets, row.OutOctets});
+        wchar_t guid[39]{};
+        StringFromGUID2(row.InterfaceGuid, guid, static_cast<int>(std::size(guid)));
+        adapters.push_back({row.InterfaceLuid.Value, utf8(row.Alias), row.InOctets, row.OutOctets, utf8(guid)});
     }
     return adapters;
 }
@@ -319,8 +322,16 @@ WindowsSource::WindowsSource() : gpus_(std::make_unique<Gpus>()) {}
 WindowsSource::~WindowsSource() = default;
 
 RawReadings WindowsSource::sample() {
+    return sample(sample_adapters());
+}
+
+std::vector<AdapterCounters> WindowsSource::sample_adapters() {
+    return adapter_counters();
+}
+
+RawReadings WindowsSource::sample(std::vector<AdapterCounters> adapters) {
     RawReadings raw{std::chrono::steady_clock::now(), std::chrono::system_clock::now(),
-                    cpu_times(), memory(), battery(), adapter_counters(), gpus_->sample()};
+                    cpu_times(), memory(), battery(), std::move(adapters), gpus_->sample()};
     raw.process_gpus = std::move(gpus_->per_process);
     return raw;
 }

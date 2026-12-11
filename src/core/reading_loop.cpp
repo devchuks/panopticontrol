@@ -31,7 +31,10 @@ void add(MinuteBucket& minute, Metric metric, std::optional<double> value) {
 }  // namespace
 
 PollResult ReadingLoop::poll() {
-    RawReadings raw = source_.sample();
+    return poll(source_.sample());
+}
+
+PollResult ReadingLoop::poll(RawReadings raw) {
     PollResult result;
     auto& reading = result.current;
     reading.memory = raw.memory;

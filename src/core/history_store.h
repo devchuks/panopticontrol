@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hardware.h"
+#include "core/network.h"
 #include "core/reading_loop.h"
 #include "core/process_monitor.h"
 
@@ -52,6 +53,11 @@ public:
     void append_sensors(const SensorMinute& minute);
     std::vector<SensorHistoryPoint> sensor_history(std::int64_t from, std::int64_t to,
                                                    std::int64_t bucket_seconds);
+
+    void append_network(std::span<const NetworkUsageRow> usage, int oldest_day);
+    std::vector<NetworkUsageRow> network_usage(int first_day, int last_day);
+    std::optional<std::string> network_setting(const std::string& key);
+    void set_network_setting(const std::string& key, const std::string& value);
 
 private:
     struct Impl;

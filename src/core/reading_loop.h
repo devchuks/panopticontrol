@@ -53,6 +53,7 @@ class ReadingLoop {
 public:
     explicit ReadingLoop(SystemSource& source) : source_(source) {}
     PollResult poll();
+    PollResult poll(RawReadings raw);
     std::optional<MinuteBucket> flush();
 
 private:

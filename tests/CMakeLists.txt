@@ -29,6 +29,9 @@ add_executable(panopticontrol_tests
   test_self_check.cpp
   test_thread_pool.cpp
   test_reading_loop.cpp
+  test_network.cpp
+  test_network_api.cpp
+  test_srum_energy.cpp
   test_process_monitor.cpp
   test_history_store.cpp
   test_mft_parser.cpp
@@ -44,8 +47,8 @@ add_executable(panopticontrol_tests
   test_payloads.cpp
 )
 if(WIN32)
-  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp)
-  target_link_libraries(panopticontrol_tests PRIVATE advapi32)
+  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp test_network_win.cpp)
+  target_link_libraries(panopticontrol_tests PRIVATE advapi32 ws2_32)
 endif()
 target_link_libraries(panopticontrol_tests PRIVATE panopticore panopticontrol_warnings GTest::gtest_main)
 target_compile_definitions(panopticontrol_tests PRIVATE

@@ -14,6 +14,8 @@ public:
     WindowsSource& operator=(const WindowsSource&) = delete;
 
     RawReadings sample() override;
+    RawReadings sample(std::vector<AdapterCounters> adapters);
+    static std::vector<AdapterCounters> sample_adapters();
     SystemInfo system_info() override;
 
 private:

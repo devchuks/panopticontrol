@@ -25,6 +25,7 @@ struct AdapterCounters {
     std::string name;
     std::uint64_t received;
     std::uint64_t sent;
+    std::string persistent_id{};
 };
 
 // One graphics adapter. Usage needs two counter readings, so it is empty on the first sample.

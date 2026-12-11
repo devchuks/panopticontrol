@@ -1,6 +1,6 @@
 // Talks to a running Panopticontrol service over its pipe and prints each message as one JSON line.
 //
-//   panopticontrol-pipe-client [--pipe NAME] [--subscribe a,b] [--request METHOD] [--seconds N]
+//   panopticontrol-pipe-client [--pipe NAME] [--subscribe a,b] [--request METHOD] [--params JSON] [--seconds N]
 //
 // Examples:
 //   panopticontrol-pipe-client --request system_info
@@ -38,6 +38,7 @@ int main(int argc, char* argv[]) {
     std::wstring pipe_name = L"\\\\.\\pipe\\Panopticontrol";
     std::vector<std::string> topics;
     std::string method;
+    nlohmann::json params = nlohmann::json::object();
     int seconds = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -48,6 +49,12 @@ int main(int argc, char* argv[]) {
             topics = split(argv[++i]);
         } else if (arg == "--request" && has_value) {
             method = argv[++i];
+        } else if (arg == "--params" && has_value) {
+            params = nlohmann::json::parse(argv[++i], nullptr, false);
+            if (!params.is_object()) {
+                std::fputs("--params requires a JSON object\n", stderr);
+                return 1;
+            }
         } else if (arg == "--seconds" && has_value) {
             seconds = std::stoi(argv[++i]);
         } else {
@@ -77,7 +84,7 @@ int main(int argc, char* argv[]) {
         client->send(nlohmann::json{{"type", "subscribe"}, {"topics", topics}}.dump());
     }
     if (!method.empty()) {
-        client->send(nlohmann::json{{"type", "request"}, {"id", 1}, {"method", method}}.dump());
+        client->send(nlohmann::json{{"type", "request"}, {"id", 1}, {"method", method}, {"params", params}}.dump());
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);

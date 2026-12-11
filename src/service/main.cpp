@@ -24,12 +24,14 @@
 #include "ipc/file_index_api.h"
 #include "ipc/hub.h"
 #include "ipc/hardware_payload.h"
+#include "ipc/network_api.h"
 #include "ipc/payloads.h"
 #include "platform/pipe_server_win.h"
 #include "platform/tray_win.h"
 #include "platform/windows_process_source.h"
 #include "platform/windows_source.h"
 #include "platform/windows_hardware.h"
+#include "platform/windows_network.h"
 #include "platform/sensor_helper_win.h"
 #include "platform/windows_volume.h"
 
@@ -366,6 +368,18 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
 
     // Workers for readings, signature checks and file-list scans.
     ThreadPool pool(4, 8);
+    ipc::NetworkApi network(pool, history, history_mutex, {
+        [] { return platform::network_connections(nlohmann::json::object()); },
+        platform::network_configuration,
+        [&data](std::string_view kind, const nlohmann::json& params, std::stop_token token,
+                const ipc::NetworkApi::Report& report) {
+            if (kind == "ping") return platform::network_ping(params, token, report);
+            if (kind == "discovery") return platform::network_discover(params.at("adapter").get<std::string>(), token);
+            if (kind == "wifi") return platform::network_wifi(params.at("scan").get<bool>(), token);
+            if (kind == "speed") return platform::network_ndt7(token, report);
+            return platform::network_srum(data, token);
+        }
+    });
 
     // The Search and Space pages (batch 3): the C: file list, built on request.
     ipc::Hub* hub_for_index = nullptr;
@@ -386,12 +400,19 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     std::vector<std::string> methods{"system_info", "process_history", "status", "refresh", "hardware",
                                      "battery_history", "sensor_history"};
     methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
+    methods.insert(methods.end(), ipc::NetworkApi::methods().begin(), ipc::NetworkApi::methods().end());
 
     ipc::Hub hub(
-        {"readings", "processes", "status", "hardware", ipc::FileIndexApi::topic}, methods,
+        {"readings", "processes", "status", "hardware", ipc::FileIndexApi::topic, ipc::NetworkApi::topic,
+         ipc::NetworkApi::connections_topic, ipc::NetworkApi::diagnostic_topic}, methods,
         [&](const std::string& method, const nlohmann::json& params) -> nlohmann::json {
             if (index_api.handles(method)) {
                 return index_api.handle(method, params);
+            }
+            if (method.starts_with("network.")) {
+                auto result = network.handle(method, params);
+                stop.wake();
+                return result;
             }
             if (method == "refresh") {
                 // The window's refresh button: take readings now instead of at the next 5 s tick.
@@ -542,12 +563,29 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 }
 
                 const bool refresh = refresh_requested.exchange(false);
-                if (now < next_core_readings && !refresh) {
+                const bool core_due = now >= next_core_readings || refresh;
+                const bool network_wanted = hub.has_subscribers(ipc::NetworkApi::topic);
+                const bool connections_wanted = hub.has_subscribers(ipc::NetworkApi::connections_topic);
+                std::vector<AdapterCounters> adapters;
+                if (core_due || network_wanted) {
+                    adapters = WindowsSource::sample_adapters();
+                    const auto wall = std::chrono::floor<std::chrono::seconds>(
+                        std::chrono::system_clock::now()).time_since_epoch().count();
+                    network.sample(adapters, now, wall, connections_wanted);
+                    if (network_wanted) hub.publish(ipc::NetworkApi::topic, network.rates());
+                }
+                if (connections_wanted && core_due)
+                    hub.publish(ipc::NetworkApi::connections_topic, network.connections());
+                if (hub.has_subscribers(ipc::NetworkApi::diagnostic_topic)) {
+                    if (auto diagnostic = network.updated_diagnostic())
+                        hub.publish(ipc::NetworkApi::diagnostic_topic, *diagnostic);
+                }
+                if (!core_due) {
                     save({}, {}, battery_minute, sensor_minute);
                     return;
                 }
                 next_core_readings = now + 5s;
-                const auto result = readings.poll();
+                const auto result = readings.poll(source.sample(std::move(adapters)));
                 if (checking && checking->result.wait_for(0s) == std::future_status::ready) {
                     processes.accept_signature(checking->id, checking->result.get());
                     checking.reset();
@@ -589,7 +627,9 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 save(result.completed, process_result.completed, battery_minute, sensor_minute);
             });
         }
-        stop.wait_for(hub.has_subscribers("hardware") ? 1s : 5s);
+        const bool fast_poll = hub.has_subscribers("hardware") || hub.has_subscribers(ipc::NetworkApi::topic) ||
+                               hub.has_subscribers(ipc::NetworkApi::diagnostic_topic);
+        stop.wait_for(fast_poll ? 1s : 5s);
     }
     file_list_memory.set({});     // before index_api goes away
     index_api.cancel_and_wait();  // a scan in progress stops at its next read
@@ -597,6 +637,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         std::lock_guard lock(hub_for_index_mutex);
         hub_for_index = nullptr;
     }
+    network.stop();
     pool.close();
     if (pending) {
         pending->get();
@@ -606,6 +647,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         tray->stop();
     }
     pipe.stop();
+    network.flush();
     save(readings.flush(), processes.flush(), battery_history.flush(), sensor_history.flush());
 }
 

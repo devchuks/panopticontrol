@@ -214,6 +214,7 @@ struct HistoryStore::Impl {
     SqliteFileLimit file_limit;
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db{nullptr, &sqlite3_close};
     int max_pages = 0;
+    bool network_ready = false;
 
     Impl(const std::filesystem::path& database, HistoryLimits limits)
         : file_limit(limits.database_bytes, limits.journal_bytes) {
@@ -270,6 +271,28 @@ struct HistoryStore::Impl {
                 PRIMARY KEY(start, resolution, series)
             ) WITHOUT ROWID;
         )sql");
+    }
+
+    sqlite3* network_db() {
+        if (!network_ready) {
+            exec(db.get(), R"sql(
+                CREATE TABLE IF NOT EXISTS network_usage(
+                    day INTEGER NOT NULL,
+                    adapter TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    received INTEGER NOT NULL,
+                    sent INTEGER NOT NULL,
+                    observed_seconds INTEGER NOT NULL,
+                    PRIMARY KEY(day, adapter)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS network_settings(
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
+                ) WITHOUT ROWID;
+            )sql");
+            network_ready = true;
+        }
+        return db.get();
     }
 
     void append(const MinuteBucket& bucket) {
@@ -384,6 +407,66 @@ HistoryStore::HistoryStore(const std::filesystem::path& database, HistoryLimits 
     : impl_(std::make_unique<Impl>(database, limits)) {}
 
 HistoryStore::~HistoryStore() = default;
+
+void HistoryStore::append_network(std::span<const NetworkUsageRow> usage, int oldest_day) {
+    if (usage.empty()) return;
+    impl_->prune_if_needed();
+    const auto db = impl_->network_db();
+    Transaction transaction(db);
+    Statement expire(db, "DELETE FROM network_usage WHERE day < ?1");
+    expire.integer(1, oldest_day);
+    expire.row();
+    Statement write(db, R"sql(
+        INSERT INTO network_usage(day,adapter,name,received,sent,observed_seconds)
+        VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(day,adapter) DO UPDATE SET name=excluded.name,
+            received=network_usage.received+excluded.received,
+            sent=network_usage.sent+excluded.sent,
+            observed_seconds=network_usage.observed_seconds+excluded.observed_seconds
+    )sql");
+    for (const auto& row : usage) {
+        write.integer(1, row.day);
+        write.text(2, row.adapter);
+        write.text(3, row.name);
+        write.integer(4, row.received);
+        write.integer(5, row.sent);
+        write.integer(6, row.observed_seconds);
+        write.row();
+        write.reset();
+    }
+    transaction.commit();
+}
+
+std::vector<NetworkUsageRow> HistoryStore::network_usage(int first_day, int last_day) {
+    Statement read(impl_->network_db(), R"sql(
+        SELECT day,adapter,name,received,sent,observed_seconds FROM network_usage
+        WHERE day BETWEEN ?1 AND ?2 ORDER BY day,adapter
+    )sql");
+    read.integer(1, first_day);
+    read.integer(2, last_day);
+    std::vector<NetworkUsageRow> usage;
+    while (read.row()) {
+        usage.push_back({static_cast<int>(read.get_integer(0)), read.get_text(1), read.get_text(2),
+                         read.get_integer(3), read.get_integer(4), read.get_integer(5)});
+    }
+    return usage;
+}
+
+std::optional<std::string> HistoryStore::network_setting(const std::string& key) {
+    Statement read(impl_->network_db(), "SELECT value FROM network_settings WHERE key=?1");
+    read.text(1, key);
+    return read.row() ? std::optional(read.get_text(0)) : std::nullopt;
+}
+
+void HistoryStore::set_network_setting(const std::string& key, const std::string& value) {
+    Statement write(impl_->network_db(), R"sql(
+        INSERT INTO network_settings(key,value) VALUES(?1,?2)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    )sql");
+    write.text(1, key);
+    write.text(2, value);
+    write.row();
+}
 
 void HistoryStore::append(const MinuteBucket& bucket) {
     impl_->prune_if_needed();
