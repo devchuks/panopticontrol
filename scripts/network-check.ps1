@@ -93,6 +93,7 @@ function Start-AppService {
         [void][Panopticontrol.Console]::CloseHandle($pi.process)
     } finally { $env:LOCALAPPDATA = $saved }
     $process = Get-Process -Id $pi.pid
+    $null = $process.Handle   # open it now: .NET can read ExitCode later only if it held a handle before the exit
     for ($i = 0; $i -lt 60; $i++) {
         if ((Ask 'status') -ne $null) { return $process }
         Start-Sleep -Milliseconds 500
@@ -259,7 +260,8 @@ if ($IdleMinutes -gt 0) {
     $han = $samples | Measure-Object handles -Minimum -Maximum
     Say ("  idle summary: CPU average {0:N3}%, private {1:N1}-{2:N1} MiB, handles {3}-{4}" -f $avg, $mem.Minimum, $mem.Maximum, $han.Minimum, $han.Maximum)
     Check ($avg -lt 1) 'idle CPU under 1%'
-    Check ($mem.Maximum -lt 150) 'private memory under the 150 MB cap'
+    # The service's own Job Object limit: 150 MB plus 200 MB while the file list is held in memory.
+    Check ($mem.Maximum -lt 350) 'private memory under the service''s 350 MB limit (150 + 200 for the file list)'
 }
 
 $code = Stop-AppService $service
