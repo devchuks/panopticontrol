@@ -288,6 +288,6 @@ TEST(FileIndexBuilder, NamesAddedAfterCountingFitInTheRoomLeft) {
     const auto index = builder.finish();
     EXPECT_EQ(index.file_count(), 100'500u);
     EXPECT_LT(index.memory_bytes(), pc::FileIndexBuilder::peak_bytes(sizes));
-    EXPECT_LT(index.memory_bytes(), 6'600'000u);  // exact room: 6.3 MB; growing by half: ~7.6 MB
+    EXPECT_LT(index.memory_bytes(), 7'200'000u);  // exact room: 6.7 MB (with sequences); growing by half: ~8 MB
 }
 

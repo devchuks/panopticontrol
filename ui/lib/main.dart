@@ -16,6 +16,7 @@ import 'src/window_settings.dart';
 void main() {
   _registerFontLicences();
   final settings = WindowSettings.standard();
+  WindowSettings.current = settings;
   final themes = ThemeController(settings?.loadTheme() ?? ThemeChoice.paper, onChanged: settings?.saveTheme);
   runApp(PanopticontrolApp(service: ServiceConnection(PipeTransport()), themes: themes));
 }

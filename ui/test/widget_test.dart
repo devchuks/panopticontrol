@@ -6,6 +6,7 @@ import 'package:panopticontrol_window/src/service.dart';
 import 'package:panopticontrol_window/src/shell.dart';
 import 'package:panopticontrol_window/src/theme.dart';
 import 'package:panopticontrol_window/src/transport.dart';
+import 'package:panopticontrol_window/src/widgets.dart';
 
 import 'fake_transport.dart';
 import 'hardware_samples.dart';
@@ -475,4 +476,128 @@ void main() {
     expect(find.text('late.txt'), findsNothing);
     expect(find.text('pagefile.sys'), findsNWidgets(2));
   });
+
+  const historyMethods = [...indexMethods, 'space_growth', 'space_history', 'space_types_history', 'space_new_files',
+      'space_alerts', 'watch_list', 'watch_add', 'watch_remove', 'saved_searches', 'search_save', 'search_delete'];
+
+  testWidgets('space history: growth, big file changes, watching a folder', (tester) async {
+    tester.view.physicalSize = const Size(1600, 2400);
+    addTearDown(tester.view.resetPhysicalSize);
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: historyMethods);
+    await tester.tap(find.text('Space'));
+    await tester.pump();
+    answer(t, 'index_status', {'state': 'ready', 'files': 10, 'finished_at': 1700000000, 'seconds': 1.0,
+        'memory_bytes': 1000, 'live': {'active': true, 'changes': 1234, 'last_change': 1700000100}});
+    await tester.pump();
+    expect(find.textContaining('live updates on (1,234 changes)'), findsOneWidget);
+    answer(t, 'folder', {'folder': item('C:', r'C:\', 10 << 30, dir: true), 'parent': null,
+        'items': [item('Users', r'C:\Users', 8 << 30, dir: true)]});
+    await tester.pump();
+    expect(t.ofType('request').firstWhere((r) => r['method'] == 'space_growth')['params']['period'], 'day');
+    answer(t, 'space_growth', {
+      'since': 1700000000,
+      'drive': {'before': 9 << 30, 'now': 10 << 30, 'delta': 1 << 30},
+      'grew': [{'path': r'C:\Users', 'before': 7 << 30, 'now': 8 << 30, 'delta': 1 << 30}],
+      'freed': [],
+    });
+    await tester.pump();
+    answer(t, 'space_new_files', {'items': [
+      {'time': 1700000050, 'path': r'C:\Users\me\Downloads\game.iso', 'kind': 'new', 'size': 3 << 30, 'delta': 3 << 30},
+    ]});
+    await tester.pump();
+    answer(t, 'watch_list', {'items': []});
+    await tester.pump();
+    answer(t, 'space_alerts', {'items': []});
+    await tester.pump();
+    answer(t, 'space_history', {'path': r'C:\', 'points': [
+      {'hour': 1700000000, 'key': r'C:\', 'size': 1, 'allocated': 9 << 30, 'files': 1},
+      {'hour': 1700003600, 'key': r'C:\', 'size': 1, 'allocated': 10 << 30, 'files': 1},
+    ]});
+    await tester.pump();
+
+    expect(find.textContaining('C: +1.0 GB since'), findsOneWidget);
+    expect(find.text(r'C:\Users'), findsOneWidget);
+    expect(find.text('game.iso'), findsOneWidget);
+    expect(t.ofType('request').firstWhere((r) => r['method'] == 'space_new_files')['params']['min_bytes'], 500 << 20);
+    expect(find.text('Nothing shrank.'), findsOneWidget);
+    expect(find.text('No watched folders.'), findsOneWidget);
+    expect(find.byType(Sparkline), findsOneWidget);
+
+    await tester.tap(find.text('7 days'));
+    await tester.pump();
+    expect(t.ofType('request').last['params']['period'], 'week');
+    answer(t, 'space_growth', {'since': null, 'grew': [], 'freed': []});
+    await tester.pump();
+    expect(find.textContaining('No history this far back yet'), findsOneWidget);
+
+    await tester.tap(find.text('1 GB+'));
+    await tester.pump();
+    expect(t.ofType('request').last['method'], 'space_new_files');
+    expect(t.ofType('request').last['params']['min_bytes'], 1 << 30);
+    answer(t, 'space_new_files', {'items': []});
+    await tester.pump();
+    expect(find.textContaining('change by 1 GB or more'), findsOneWidget);
+
+    await tester.tap(find.textContaining('Watch this folder'));
+    await tester.pump();
+    final add = t.ofType('request').last;
+    expect(add['method'], 'watch_add');
+    expect(add['params']['path'], r'C:\');
+    answer(t, 'watch_add', {'path': r'C:\'});
+    await tester.pump();
+    answer(t, 'watch_list', {'items': [{'path': r'C:\', 'alert_bytes': 1 << 30, 'added': 1700000000, 'allocated': 10 << 30}]});
+    await tester.pump();
+    answer(t, 'space_alerts', {'items': [{'time': 1700000000, 'path': r'C:\', 'grew': 2 << 30}]});
+    await tester.pump();
+    expect(find.text('Stop watching this folder'), findsOneWidget);
+    expect(find.textContaining('grew 2.0 GB in an hour'), findsOneWidget);
+    answer(t, 'biggest', {'items': []});
+    await tester.pump();
+    answer(t, 'types', {'categories': [], 'extensions': []});
+    await tester.pump();
+    for (final r in t.ofType('request').where((r) => r['answered'] != true && r['method'] != 'refresh')) {
+      fail('unanswered request: ${r['method']}');
+    }
+  });
+
+  testWidgets('search: save a search and run it again', (tester) async {
+    final (t, _) = await pumpApp(tester);
+    t.connectAndWelcome(topics: const ['readings', 'processes', 'status', 'index'], methods: historyMethods);
+    await tester.tap(find.text('Search').first);
+    await tester.pump();
+    answer(t, 'index_status', {'state': 'ready', 'files': 10, 'finished_at': 1700000000, 'seconds': 1.0, 'memory_bytes': 1000});
+    answer(t, 'saved_searches', {'items': [
+      {'name': 'Big videos', 'query': {'text': '', 'extension': 'mp4', 'kind': 'files', 'min_size': 1 << 30, 'days': 0}, 'saved': 1},
+    ]});
+    await tester.pump();
+    expect(find.text('Big videos'), findsOneWidget);
+    await tester.tap(find.text('Big videos'));
+    await tester.pump();
+    final search = t.ofType('request').last;
+    expect(search['method'], 'search');
+    expect(search['params']['extension'], 'mp4');
+    expect(search['params']['min_size'], 1 << 30);
+    expect(search['params']['kind'], 'files');
+    answer(t, 'search', {'total': 0, 'items': [], 'took_ms': 1});
+    await tester.pump();
+    expect(find.text('Delete "Big videos"'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, 'report');
+    await tester.pump();
+    await tester.tap(find.text('Save this search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'Reports');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    final save = t.ofType('request').last;
+    expect(save['method'], 'search_save');
+    expect(save['params']['name'], 'Reports');
+    expect(save['params']['query']['text'], 'report');
+    answer(t, 'search_save', {'saved': 'Reports'});
+    await tester.pump();
+    answer(t, 'saved_searches', {'items': []});
+    await tester.pump();
+  });
 }
+

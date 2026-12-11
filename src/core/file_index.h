@@ -16,11 +16,12 @@
 //   name in its record. Its other names show the size but add nothing ("extra link").
 // - Files whose parent folder is missing or was reused go under a synthetic "<orphaned>" folder.
 //
-// Immutable once built; safe to read from several threads.
+// Queries can share the index; the service serializes journal updates with callers.
 
-#include "core/mft_parser.h"
+#include "core/change_journal.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -35,7 +36,8 @@ using DirId = std::uint32_t;
 constexpr std::uint32_t no_id = ~0u;
 
 namespace entry_flag {
-constexpr std::uint16_t directory = 0x1, extra_link = 0x2, synthetic = 0x4, orphaned = 0x8;
+constexpr std::uint16_t directory = 0x1, extra_link = 0x2, synthetic = 0x4, orphaned = 0x8,
+                        removed = 0x10, live_name = 0x20;
 }
 namespace record_flag {
 constexpr std::uint16_t hidden = 0x1, system = 0x2, readonly = 0x4, reparse = 0x8, compressed = 0x10,
@@ -78,6 +80,19 @@ struct SearchResult {
     bool cancelled = false;
 };
 
+struct FileVersion {
+    std::string path;
+    bool directory = false;
+    std::uint64_t size = 0;
+    std::uint64_t allocated = 0;
+};
+
+struct FileChange {
+    std::optional<FileVersion> before;
+    std::optional<FileVersion> after;
+    bool created = false;
+};
+
 struct TypeTotal {
     std::string key;  // category name, or an extension
     std::uint64_t size = 0;
@@ -93,6 +108,10 @@ public:
 
     std::size_t entry_count() const { return entries_.size(); }
     std::size_t dir_count() const { return dirs_.size(); }
+    static constexpr std::size_t max_live_entries = 32'768;
+    bool needs_checkpoint() const;
+    // Apply a batch of current NTFS records. The caller keeps the index private until commit.
+    std::vector<FileChange> apply(std::span<const IndexUpdate> updates, std::string_view excluded);
     std::uint64_t file_count() const;  // files in totals (extra links not counted)
     DirId root() const { return 0; }
     // Bytes held by the index (for the budget and BUDGET.md).
@@ -118,6 +137,7 @@ public:
 
 private:
     friend class FileIndexBuilder;
+    friend class FileIndexSnapshot;
 
     struct Record {  // one per MFT record slot, shared by all its names (16 bytes)
         std::uint32_t size_low = 0;      // folders: their slot number instead (folders have no data)
@@ -147,7 +167,17 @@ private:
         std::uint64_t allocated = 0;
     };
 
-    std::string_view name_of(const Entry& e) const { return {names_.data() + e.name_offset, e.name_length}; }
+    std::span<const char> base_names() const;
+    std::string_view name_of(const Entry& e) const;
+    const Record& record(std::uint32_t slot) const;
+    bool visible(const Entry& e) const;
+    std::vector<EntryId> child_ids(DirId dir) const;
+    std::vector<EntryId> links(std::uint32_t slot) const;
+    std::optional<DirId> parent_slot(FileRef ref) const;
+    void change_totals(DirId parent, const Dir& totals, bool add);
+    std::optional<FileVersion> version(std::span<const EntryId> names) const;
+    FileChange replace(const IndexUpdate& update);
+    bool excluded(std::uint32_t slot, const IndexUpdate& update, std::optional<DirId> scope) const;
     std::uint64_t allocated_of(const Record& r) const { return std::uint64_t{r.allocated_clusters} * cluster_bytes_; }
     bool inside(DirId parent, DirId scope) const;
     std::unordered_map<std::string, TypeTotal> totals_by_extension(DirId scope) const;
@@ -156,11 +186,20 @@ private:
     std::string drive_;              // "C:"
     std::uint32_t cluster_bytes_ = 4096;
     std::vector<char> names_;
+    std::shared_ptr<const void> name_mapping_;
+    std::span<const char> mapped_names_;
+    std::vector<char> live_names_;
+    std::vector<std::uint16_t> sequences_;
+    std::size_t base_entry_count_ = 0;
+    bool moved_dirs_ = false;
     std::vector<Record> records_;
     std::vector<Entry> entries_;
     std::vector<EntryId> children_;  // entries grouped by parent folder (see Dir::first_child)
     std::vector<Dir> dirs_;          // 0 = root, 1 = <orphaned>
     std::vector<std::uint32_t> dir_by_pre_;  // pre-order number -> DirId
+    std::unordered_map<std::uint32_t, std::pair<Record, std::uint16_t>> new_slots_;
+    std::unordered_map<std::uint32_t, std::vector<EntryId>> live_links_;
+    std::unordered_map<DirId, std::vector<EntryId>> live_children_;
 };
 
 // What a first pass over the MFT counted, so the builder can reserve exactly and the scan can
@@ -202,5 +241,11 @@ std::string to_utf8(std::u16string_view text);
 
 // FILETIME (100 ns ticks since 1601) to Unix seconds, clamped to 0..UINT32_MAX.
 std::uint32_t filetime_to_unix(std::uint64_t filetime);
+
+// One file's current state for FileIndex::apply, from its base record and the extension records
+// its attribute list names (same size rules as a full scan). A record not in use, or one that is
+// itself an extension record, gives an update with no names (the slot is vacant for the index).
+IndexUpdate index_update_from(std::uint32_t slot, const ParsedRecord& base,
+                              std::span<const ParsedRecord> extensions);
 
 }  // namespace pc

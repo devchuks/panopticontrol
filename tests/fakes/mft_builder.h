@@ -71,6 +71,17 @@ public:
         return *this;
     }
 
+    // A resident $ATTRIBUTE_LIST naming the records that hold this file's attributes.
+    RecordBuilder& attribute_list(const std::vector<std::uint64_t>& records) {
+        std::vector<std::byte> v(records.size() * 0x20);
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            put<std::uint32_t>(v, i * 0x20, 0x80);           // attribute type ($DATA)
+            put<std::uint16_t>(v, i * 0x20 + 4, 0x20);       // entry length
+            put<std::uint64_t>(v, i * 0x20 + 0x10, records[i] | (std::uint64_t{1} << 48));
+        }
+        return resident(0x20, v);
+    }
+
     // Add raw attribute bytes (for damaged-record tests).
     RecordBuilder& raw(const std::vector<std::byte>& bytes) {
         attributes_.insert(attributes_.end(), bytes.begin(), bytes.end());

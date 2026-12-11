@@ -104,6 +104,8 @@ bool parse_file_record(std::span<const std::byte> record, ParsedRecord& out) {
     out.modified = out.data_size = out.data_allocated = out.wof_allocated = 0;
     out.base = {};
     out.names.clear();
+    out.attribute_records.clear();
+    out.attribute_list_elsewhere = false;
 
     if (record.size() < 0x30 || !std::equal(file_signature.begin(), file_signature.end(), record.begin())) {
         return false;
@@ -148,6 +150,23 @@ bool parse_file_record(std::span<const std::byte> record, ParsedRecord& out) {
             if (0x42 + chars * 2 > v.size()) return false;
             out.names.push_back({FileRef::from(read<std::uint64_t>(v, 0x00)), utf16_at(v, 0x42, chars),
                                  static_cast<NameSpace>(std::to_integer<std::uint8_t>(v[0x41]) & 3)});
+        } else if (type == attr_type::attribute_list) {
+            if (nonresident) {
+                out.attribute_list_elsewhere = true;
+            } else {
+                // Entries: type u32 @0, length u16 @4, ..., record reference u64 @0x10.
+                const auto v = resident_value(a);
+                for (std::size_t at = 0; at + 0x18 <= v.size();) {
+                    const std::size_t entry = read<std::uint16_t>(v, at + 4);
+                    if (entry < 0x18 || at + entry > v.size()) return false;
+                    const auto ref = FileRef::from(read<std::uint64_t>(v, at + 0x10)).record;
+                    if (std::find(out.attribute_records.begin(), out.attribute_records.end(), ref) ==
+                        out.attribute_records.end()) {
+                        out.attribute_records.push_back(ref);
+                    }
+                    at += entry;
+                }
+            }
         } else if (type == attr_type::data && (stream.empty() || stream == wof_stream)) {
             std::uint64_t size = 0, allocated = 0;
             bool first_piece = true;

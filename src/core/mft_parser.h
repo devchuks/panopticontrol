@@ -57,6 +57,10 @@ struct ParsedRecord {
     bool has_wof = false;              // Windows' own file compression (named stream "WofCompressedData")
     std::uint64_t wof_allocated = 0;
     std::vector<ParsedName> names;     // every $FILE_NAME, DOS-only names included (the index skips them)
+    // From $ATTRIBUTE_LIST: records holding this file's other attributes (may include this record).
+    // A full scan doesn't need it (it reads every record); re-reading one file does.
+    std::vector<std::uint64_t> attribute_records;
+    bool attribute_list_elsewhere = false;  // the list itself is stored outside the record (rare)
 };
 
 // Parse a record whose fixups were already restored. Returns false if the record is damaged

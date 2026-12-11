@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <queue>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -286,7 +287,15 @@ FileIndex FileIndexBuilder::finish() {
         }
     }
     std::vector<std::uint16_t>().swap(parent_seq_);
-    std::vector<std::uint16_t>().swap(sequence_);
+    ix.sequences_ = std::move(sequence_);
+
+    const auto in_record_order = [](const auto& a, const auto& b) {
+        return a.record == b.record ? a.name_offset < b.name_offset : a.record < b.record;
+    };
+    if (!std::is_sorted(entries.begin(), entries.end(), in_record_order)) {
+        std::sort(entries.begin(), entries.end(), in_record_order);
+    }
+    ix.base_entry_count_ = entries.size() + 2;
 
     // The root and <orphaned> get names of their own (the root's name is the drive).
     auto add_synthetic = [&](std::string_view name, DirId parent) {
@@ -375,6 +384,261 @@ FileIndex FileIndexBuilder::finish() {
     return std::move(ix);
 }
 
+// ---------- journal updates ----------
+
+std::span<const char> FileIndex::base_names() const {
+    if (name_mapping_) return mapped_names_;
+    return names_;
+}
+
+std::string_view FileIndex::name_of(const Entry& e) const {
+    const auto names = (e.flags & entry_flag::live_name) ? std::span<const char>{live_names_} : base_names();
+    return {names.data() + e.name_offset, e.name_length};
+}
+
+const FileIndex::Record& FileIndex::record(std::uint32_t slot) const {
+    return slot < records_.size() ? records_[slot] : new_slots_.at(slot).first;
+}
+
+bool FileIndex::visible(const Entry& e) const {
+    if (e.flags & entry_flag::removed) return false;
+    return !moved_dirs_ || e.parent == no_id || inside(e.parent, root());
+}
+
+std::vector<EntryId> FileIndex::child_ids(DirId dir) const {
+    std::vector<EntryId> result;
+    const auto& d = dirs_[dir];
+    for (std::size_t i = d.first_child; i < d.first_child + d.child_count; ++i) {
+        const auto id = children_[i];
+        if (!(entries_[id].flags & entry_flag::removed)) result.push_back(id);
+    }
+    if (const auto it = live_children_.find(dir); it != live_children_.end()) {
+        result.insert(result.end(), it->second.begin(), it->second.end());
+    }
+    return result;
+}
+
+std::vector<EntryId> FileIndex::links(std::uint32_t slot) const {
+    if (const auto it = live_links_.find(slot); it != live_links_.end()) return it->second;
+    std::vector<EntryId> result;
+    if (base_entry_count_ < 2) return result;
+    const auto end = entries_.begin() + static_cast<std::ptrdiff_t>(base_entry_count_ - 2);
+    auto it = std::lower_bound(entries_.begin(), end, slot, [](const Entry& e, auto key) {
+        return e.record < key;
+    });
+    while (it != end && it->record == slot) {
+        result.push_back(static_cast<EntryId>(it - entries_.begin()));
+        ++it;
+    }
+    return result;
+}
+
+std::optional<DirId> FileIndex::parent_slot(FileRef ref) const {
+    if (ref.record >= no_id || dirs_.empty()) return std::nullopt;
+    const auto slot = static_cast<std::uint32_t>(ref.record);
+    if (slot < sequences_.size()) {
+        if (sequences_[slot] != ref.sequence) return std::nullopt;
+    } else {
+        const auto it = new_slots_.find(slot);
+        if (it == new_slots_.end() || it->second.second != ref.sequence) return std::nullopt;
+    }
+    if (slot == root_record) return root();
+    const auto& r = record(slot);
+    if (r.size_low >= dirs_.size()) return std::nullopt;
+    const auto id = dirs_[r.size_low].entry;
+    if (id == no_id || entries_[id].record != slot || !visible(entries_[id])) return std::nullopt;
+    return r.size_low;
+}
+
+void FileIndex::change_totals(DirId parent, const Dir& totals, bool add) {
+    for (std::size_t depth = 0; depth < max_depth && parent != no_id; ++depth) {
+        auto& dir = dirs_[parent];
+        if (add) {
+            dir.size += totals.size;
+            dir.allocated += totals.allocated;
+            dir.files += totals.files;
+        } else {
+            dir.size -= std::min(dir.size, totals.size);
+            dir.allocated -= std::min(dir.allocated, totals.allocated);
+            dir.files -= std::min(dir.files, totals.files);
+        }
+        if (dir.entry == no_id) break;
+        parent = entries_[dir.entry].parent;
+    }
+}
+
+std::optional<FileVersion> FileIndex::version(std::span<const EntryId> names) const {
+    if (names.empty() || !visible(entries_[names.front()])) return std::nullopt;
+    const auto first = info(names.front());
+    return FileVersion{path(first.id), first.is_directory, first.size, first.allocated};
+}
+
+bool FileIndex::excluded(std::uint32_t slot, const IndexUpdate& update, std::optional<DirId> scope) const {
+    if (!scope) return false;
+    const auto old = links(slot);
+    if (!old.empty() && dir_of(old.front()) == scope) return true;
+    // Preserve hard links outside the excluded tree even when one name points inside it.
+    for (const auto id : old) {
+        if (!inside(entries_[id].parent, *scope)) return false;
+    }
+    for (const auto& name : update.names) {
+        const auto parent = parent_slot(name.parent);
+        if (!parent || !inside(*parent, *scope)) return false;
+    }
+    return !old.empty() || !update.names.empty();
+}
+
+FileChange FileIndex::replace(const IndexUpdate& update) {
+    const auto old = links(update.slot);
+    FileChange change;
+    change.before = version(old);
+    if (old.empty() && update.names.empty()) return change;
+
+    auto* replacement = update.slot < records_.size() ? &records_[update.slot] : nullptr;
+    auto* sequence = update.slot < sequences_.size() ? &sequences_[update.slot] : nullptr;
+    if (!replacement) {
+        auto& pair = new_slots_[update.slot];
+        replacement = &pair.first;
+        sequence = &pair.second;
+    }
+    const bool same_file = *sequence == update.sequence;
+    const auto old_dir = old.empty() ? std::nullopt : dir_of(old.front());
+    const bool keep_dir = old_dir && same_file && update.directory && !update.names.empty();
+    const auto count = update.directory ? std::min<std::size_t>(1, update.names.size()) : update.names.size();
+    if (same_file && count == old.size() && change.before &&
+        update.directory == change.before->directory && replacement->flags == update.flags &&
+        replacement->modified == update.modified &&
+        (update.directory || (replacement->size() == update.size &&
+                              allocated_of(*replacement) == update.allocated))) {
+        bool equal = true;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& old_name = entries_[old[i]];
+            const auto& name = update.names[i];
+            if (name_of(old_name) != name.name || old_name.parent != parent_slot(name.parent).value_or(orphan_dir)) {
+                equal = false;
+                break;
+            }
+        }
+        if (equal) {
+            change.after = change.before;
+            return change;
+        }
+    }
+
+    Dir totals;
+    if (old_dir) {
+        totals = dirs_[*old_dir];
+    } else if (change.before) {
+        totals.size = change.before->size;
+        totals.allocated = change.before->allocated;
+        totals.files = 1;
+    }
+    if (change.before) change_totals(entries_[old.front()].parent, totals, false);
+    if (old_dir) {
+        moved_dirs_ = true;
+        dirs_[*old_dir].entry = no_id;
+    }
+    for (const auto id : old) {
+        auto& entry = entries_[id];
+        entry.flags |= entry_flag::removed;
+        if (entry.flags & entry_flag::live_name) {
+            auto& siblings = live_children_.at(entry.parent);
+            std::erase(siblings, id);
+            if (siblings.empty()) live_children_.erase(entry.parent);
+        }
+    }
+
+    *replacement = {};
+    *sequence = update.sequence;
+    auto& ids = live_links_[update.slot];
+    ids.clear();
+    if (count == 0) return change;
+    auto& r = *replacement;
+    const auto size = std::min(update.size, (std::uint64_t{1} << 48) - 1);
+    r.size_low = static_cast<std::uint32_t>(size);
+    r.size_high = static_cast<std::uint16_t>(size >> 32);
+    r.allocated_clusters = clusters_for(update.allocated, cluster_bytes_);
+    r.modified = update.modified;
+    r.flags = update.flags;
+
+    if (update.directory) {
+        moved_dirs_ = true;
+        r.size_low = keep_dir ? *old_dir : static_cast<DirId>(dirs_.size());
+        r.size_high = 0;
+        if (!keep_dir) {
+            dirs_.emplace_back();
+            totals = {};
+        }
+    } else {
+        totals = {};
+        totals.size = r.size();
+        totals.allocated = allocated_of(r);
+        totals.files = 1;
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& name = update.names[i];
+        const auto parent = parent_slot(name.parent).value_or(orphan_dir);
+        Entry e;
+        e.parent = parent;
+        e.record = update.slot;
+        e.flags = entry_flag::live_name;
+        if (update.directory) e.flags |= entry_flag::directory;
+        if (i != 0) e.flags |= entry_flag::extra_link;
+        e.name_offset = static_cast<std::uint32_t>(live_names_.size());
+        e.name_length = static_cast<std::uint16_t>(name.name.size());
+        live_names_.insert(live_names_.end(), name.name.begin(), name.name.end());
+        const auto id = static_cast<EntryId>(entries_.size());
+        entries_.push_back(e);
+        ids.push_back(id);
+        live_children_[parent].push_back(id);
+    }
+    if (update.directory) dirs_[r.size_low].entry = ids.front();
+    change_totals(entries_[ids.front()].parent, totals, true);
+    change.after = version(ids);
+    change.created = change.after && (!change.before || !same_file);
+    return change;
+}
+
+bool FileIndex::needs_checkpoint() const {
+    return entries_.size() - base_entry_count_ >= max_live_entries ||
+           live_links_.size() >= max_live_entries ||
+           live_names_.size() >= 8 * 1024 * 1024;
+}
+
+std::vector<FileChange> FileIndex::apply(std::span<const IndexUpdate> updates, std::string_view excluded_path) {
+    const auto scope = excluded_path.empty() ? std::nullopt : find_dir(excluded_path);
+    std::vector<FileChange> changes;
+    changes.reserve(updates.size());
+    std::unordered_map<std::uint32_t, std::size_t> positions;
+    std::vector<bool> visited(updates.size());
+    for (std::size_t i = 0; i < updates.size(); ++i) positions.emplace(updates[i].slot, i);
+
+    const auto visit = [&](auto& self, std::size_t i, std::size_t depth) -> void {
+        if (visited[i]) return;
+        if (depth == max_depth) throw std::runtime_error("Index update parent chain too long");
+        visited[i] = true;
+        const auto& update = updates[i];
+        for (const auto& name : update.names) {
+            if (name.name.empty() || name.name.size() > 1024) throw std::runtime_error("Invalid index name");
+            if (name.parent.record >= no_id) continue;
+            const auto parent = positions.find(static_cast<std::uint32_t>(name.parent.record));
+            if (parent != positions.end() && updates[parent->second].directory) {
+                self(self, parent->second, depth + 1);
+            }
+        }
+        if (update.slot == root_record || excluded(update.slot, update, scope)) return;
+        const auto change = replace(update);
+        if (change.before || change.after) changes.push_back(change);
+    };
+
+    for (std::size_t i = 0; i < updates.size(); ++i) {
+        if (!updates[i].names.empty()) visit(visit, i, 0);
+    }
+    for (std::size_t i = 0; i < updates.size(); ++i) visit(visit, i, 0);
+    return changes;
+}
+
 // ---------- queries ----------
 
 std::uint64_t FileIndex::file_count() const { return dirs_.empty() ? 0 : dirs_[0].files; }
@@ -382,20 +646,21 @@ std::uint64_t FileIndex::file_count() const { return dirs_.empty() ? 0 : dirs_[0
 std::size_t FileIndex::memory_bytes() const {
     return names_.capacity() + records_.capacity() * sizeof(Record) + entries_.capacity() * sizeof(Entry) +
            children_.capacity() * sizeof(EntryId) + dirs_.capacity() * sizeof(Dir) +
-           dir_by_pre_.capacity() * sizeof(std::uint32_t);
+           dir_by_pre_.capacity() * sizeof(std::uint32_t) + sequences_.capacity() * sizeof(std::uint16_t) +
+           live_names_.capacity() + live_links_.size() * 96 + live_children_.size() * 64 + new_slots_.size() * 48;
 }
 
 std::optional<DirId> FileIndex::dir_of(EntryId id) const {
     if (id >= entries_.size()) return std::nullopt;
     const auto& e = entries_[id];
-    if (!(e.flags & entry_flag::directory) || (e.flags & entry_flag::extra_link)) return std::nullopt;
+    if ((e.flags & entry_flag::removed) || !(e.flags & entry_flag::directory) || (e.flags & entry_flag::extra_link)) return std::nullopt;
     if (e.flags & entry_flag::synthetic) return e.parent == no_id ? DirId{0} : orphan_dir;
     if (e.record == root_record) return DirId{0};
-    return records_[e.record].size_low;
+    return record(e.record).size_low;
 }
 
 std::optional<DirId> FileIndex::parent_of(EntryId id) const {
-    if (id >= entries_.size() || entries_[id].parent == no_id) return std::nullopt;
+    if (id >= entries_.size() || !visible(entries_[id]) || entries_[id].parent == no_id) return std::nullopt;
     return entries_[id].parent;
 }
 
@@ -403,7 +668,8 @@ FileInfo FileIndex::info(EntryId id) const {
     FileInfo out;
     if (id >= entries_.size()) return out;
     const auto& e = entries_[id];
-    const auto& r = records_[e.record];
+    if (!visible(e)) return out;
+    const auto& r = record(e.record);
     out.id = id;
     out.name = name_of(e);
     out.is_directory = (e.flags & entry_flag::directory) != 0;
@@ -436,7 +702,7 @@ std::string FileIndex::join_path(std::vector<std::string_view>& parts) const {
 }
 
 std::string FileIndex::path(EntryId id) const {
-    if (id >= entries_.size()) return {};
+    if (id >= entries_.size() || !visible(entries_[id])) return {};
     std::vector<std::string_view> parts;
     EntryId current = id;
     for (std::size_t depth = 0; depth < max_depth; ++depth) {
@@ -465,10 +731,8 @@ std::optional<DirId> FileIndex::find_dir(std::string_view text) const {
             first = false;
             if (iequals(part, drive_)) continue;  // "C:" names the root
         }
-        const auto& d = dirs_[current];
         std::optional<DirId> found;
-        for (std::uint32_t c = d.first_child; c < d.first_child + d.child_count; ++c) {
-            const EntryId i = children_[c];
+        for (const EntryId i : child_ids(current)) {
             if (iequals(name_of(entries_[i]), part)) {
                 if (const auto slot = dir_of(i)) {
                     found = slot;
@@ -483,8 +747,17 @@ std::optional<DirId> FileIndex::find_dir(std::string_view text) const {
 }
 
 bool FileIndex::inside(DirId parent, DirId scope) const {
-    if (scope == 0) return true;
     if (parent >= dirs_.size() || scope >= dirs_.size()) return false;
+    if (moved_dirs_) {
+        for (std::size_t depth = 0; depth < max_depth; ++depth) {
+            if (parent == scope) return true;
+            const auto entry = dirs_[parent].entry;
+            if (entry == no_id || entries_[entry].parent == no_id) break;
+            parent = entries_[entry].parent;
+        }
+        return false;
+    }
+    if (scope == 0) return true;
     const auto p = dirs_[parent].pre;
     return p != no_id && p >= dirs_[scope].pre && p <= dirs_[scope].last;
 }
@@ -492,11 +765,9 @@ bool FileIndex::inside(DirId parent, DirId scope) const {
 std::vector<EntryId> FileIndex::children(DirId dir, std::size_t limit) const {
     std::vector<EntryId> out;
     if (dir >= dirs_.size()) return out;
-    const auto& d = dirs_[dir];
-    for (std::uint32_t c = d.first_child; c < d.first_child + d.child_count; ++c) {
-        const EntryId i = children_[c];
+    for (const auto i : child_ids(dir)) {
         const auto& e = entries_[i];
-        if ((e.flags & entry_flag::synthetic) && dirs_[orphan_dir].child_count == 0) continue;  // empty <orphaned>
+        if ((e.flags & entry_flag::synthetic) && child_ids(orphan_dir).empty()) continue;  // empty <orphaned>
         out.push_back(i);
     }
     auto bigger = [&](EntryId a, EntryId b) {
@@ -515,16 +786,17 @@ std::vector<EntryId> FileIndex::children(DirId dir, std::size_t limit) const {
 std::vector<EntryId> FileIndex::biggest_files(DirId scope, std::size_t limit) const {
     // Min-heap of the `limit` biggest seen so far: O(n log limit).
     auto smaller = [&](EntryId a, EntryId b) {
-        return allocated_of(records_[entries_[a].record]) > allocated_of(records_[entries_[b].record]);
+        return allocated_of(record(entries_[a].record)) > allocated_of(record(entries_[b].record));
     };
     std::priority_queue<EntryId, std::vector<EntryId>, decltype(smaller)> heap(smaller);
     if (limit == 0) return {};
     for (EntryId i = 0; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
-        if ((e.flags & (entry_flag::directory | entry_flag::extra_link)) || !inside(e.parent, scope)) continue;
+        if ((e.flags & (entry_flag::directory | entry_flag::extra_link | entry_flag::removed)) ||
+            !inside(e.parent, scope) || !visible(e)) continue;
         if (heap.size() < limit) {
             heap.push(i);
-        } else if (allocated_of(records_[e.record]) > allocated_of(records_[entries_[heap.top()].record])) {
+        } else if (allocated_of(record(e.record)) > allocated_of(record(entries_[heap.top()].record))) {
             heap.pop();
             heap.push(i);
         }
@@ -557,7 +829,8 @@ std::unordered_map<std::string, TypeTotal> FileIndex::totals_by_extension(DirId 
     std::unordered_map<std::string, TypeTotal> map;
     std::string key;  // reused: no allocation per file
     for (const auto& e : entries_) {
-        if ((e.flags & (entry_flag::directory | entry_flag::extra_link)) || !inside(e.parent, scope)) continue;
+        if ((e.flags & (entry_flag::directory | entry_flag::extra_link | entry_flag::removed)) ||
+            !inside(e.parent, scope) || !visible(e)) continue;
         const auto ext = extension_of(name_of(e));
         if (ext.size() > 16) {
             key = "(long)";
@@ -567,7 +840,7 @@ std::unordered_map<std::string, TypeTotal> FileIndex::totals_by_extension(DirId 
         }
         auto it = map.find(key);
         if (it == map.end()) it = map.emplace(key, TypeTotal{key, 0, 0, 0}).first;
-        const auto& r = records_[e.record];
+        const auto& r = record(e.record);
         it->second.size += r.size();
         it->second.allocated += allocated_of(r);
         it->second.files += 1;
@@ -610,7 +883,7 @@ SearchResult FileIndex::search(const SearchQuery& q, std::stop_token stop) const
             return result;
         }
         const auto& e = entries_[i];
-        if (e.flags & entry_flag::synthetic) continue;
+        if ((e.flags & entry_flag::synthetic) || !visible(e)) continue;
         const bool is_dir = (e.flags & entry_flag::directory) != 0;
         if ((q.kind == SearchKind::files && is_dir) || (q.kind == SearchKind::folders && !is_dir)) continue;
         if (q.inside && !inside(e.parent, *q.inside)) continue;
@@ -618,12 +891,12 @@ SearchResult FileIndex::search(const SearchQuery& q, std::stop_token stop) const
         if (!icontains(name, needle)) continue;
         if (!want_ext.empty() && !iequals(extension_of(name), want_ext)) continue;
         if (q.modified_after != 0 || q.modified_before != 0) {
-            const auto modified = records_[e.record].modified;
+            const auto modified = record(e.record).modified;
             if (q.modified_after != 0 && modified < q.modified_after) continue;
             if (q.modified_before != 0 && modified >= q.modified_before) continue;
         }
         if (q.min_size != 0 || q.max_size != ~0ull) {
-            const auto size = is_dir ? info(i).size : records_[e.record].size();
+            const auto size = is_dir ? info(i).size : record(e.record).size();
             if (size < q.min_size || size > q.max_size) continue;
         }
         matches.push_back(i);
@@ -640,7 +913,7 @@ SearchResult FileIndex::search(const SearchQuery& q, std::stop_token stop) const
             break;
         case SortBy::modified:
             before = [&](EntryId a, EntryId b) {
-                return records_[entries_[a].record].modified < records_[entries_[b].record].modified;
+                return record(entries_[a].record).modified < record(entries_[b].record).modified;
             };
             break;
     }
@@ -657,4 +930,55 @@ SearchResult FileIndex::search(const SearchQuery& q, std::stop_token stop) const
     return result;
 }
 
+// ---------- one file, re-read ----------
+
+IndexUpdate index_update_from(std::uint32_t slot, const ParsedRecord& base,
+                              std::span<const ParsedRecord> extensions) {
+    IndexUpdate u;
+    u.slot = slot;
+    u.sequence = base.sequence;
+    if (!base.in_use || base.base.record != 0) return u;  // vacant, or not a file's own record
+    u.directory = base.is_directory;
+    std::uint64_t allocated = 0;
+    unsigned flags = 0;
+    auto take = [&](const ParsedRecord& rec) {
+        if (rec.has_standard_info) {
+            u.modified = filetime_to_unix(rec.modified);
+            if (rec.attributes & attr::hidden) flags |= record_flag::hidden;
+            if (rec.attributes & attr::system) flags |= record_flag::system;
+            if (rec.attributes & attr::readonly) flags |= record_flag::readonly;
+            if (rec.attributes & attr::reparse_point) flags |= record_flag::reparse;
+            if (rec.attributes & attr::compressed) flags |= record_flag::compressed;
+            if (rec.attributes & attr::sparse) flags |= record_flag::sparse;
+            if (rec.attributes & attr::encrypted) flags |= record_flag::encrypted;
+        }
+        if (rec.has_data) {
+            u.size = rec.data_size;
+            allocated += rec.data_allocated;
+        }
+        if (rec.has_wof) {
+            flags |= record_flag::wof;
+            allocated += rec.wof_allocated;
+        }
+        for (const auto& n : rec.names) {
+            if (n.space == NameSpace::dos) continue;
+            std::vector<char> utf8;
+            append_utf8(n.name, utf8);
+            u.names.push_back({n.parent, std::string(utf8.begin(), utf8.end())});
+        }
+    };
+    take(base);
+    for (const auto& ext : extensions) {
+        if (ext.in_use && ext.base.record == slot) take(ext);
+    }
+    if (u.directory) {
+        u.size = 0;
+        allocated = 0;
+    }
+    u.allocated = allocated;
+    u.flags = static_cast<std::uint8_t>(flags);
+    return u;
+}
+
 }  // namespace pc
+

@@ -42,6 +42,9 @@ add_library(panopticore STATIC
   src/core/mft_parser.cpp
   src/core/mft_scan.cpp
   src/core/file_index.cpp
+  src/core/change_journal.cpp
+  src/core/file_index_snapshot.cpp
+  src/core/space_history.cpp
   src/core/file_types.cpp
   src/core/gpu_usage.cpp
   src/core/hardware.cpp
@@ -54,7 +57,7 @@ add_library(panopticore STATIC
 )
 if(WIN32)
   target_sources(panopticore PRIVATE
-    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp src/platform/windows_volume.cpp
+    src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp src/platform/windows_volume.cpp src/platform/windows_change_journal.cpp
     src/platform/pipe_security_win.cpp src/platform/pipe_server_win.cpp src/platform/pipe_client_win.cpp
     src/platform/tray_win.cpp src/platform/windows_hardware.cpp src/platform/sensor_helper_win.cpp
     src/platform/windows_network.cpp src/platform/ndt7_win.cpp src/platform/srum_win.cpp)
