@@ -300,3 +300,29 @@ TEST(FileIndexApiLive, HourlyTotalsGiveGrowthAndWatchedFolderAlerts) {
     EXPECT_EQ(f.api->handle("watch_remove", {{"path", "C:\\Games"}})["removed"], true);
 }
 
+TEST(FileIndexApiLive, NewGrownAndDeletedFilesAreRecordedInOrder) {
+    LiveFixture f;
+    f.api.reset();
+    pc::ipc::FileIndexApi::Options o;
+    o.journal = [&f] { return std::make_unique<FakeJournal>(f.journal); };
+    o.history = f.history.get();
+    o.poll_every = std::chrono::milliseconds(5);
+    f.api = std::make_unique<pc::ipc::FileIndexApi>(f.pool, small_drive, o, [](const json&) {});
+    f.api->handle("index_start", nullptr);
+    ASSERT_EQ(f.wait_ready()["state"], "ready");
+    auto step = [&](pc::IndexUpdate u) {
+        const auto before = f.api->status()["live"]["changes"].get<int>();
+        f.journal->change(std::move(u));
+        ASSERT_TRUE(f.eventually([&] { return f.api->status()["live"]["changes"].get<int>() > before; }));
+    };
+    step(file_update(12, 5, 5, "test.bin", 0));
+    step(file_update(12, 5, 5, "test.bin", 64ull << 20));
+    step(file_update(12, 5, 5, "test.bin", 128ull << 20));
+    step(file_update(12, 5, 5, "renamed.bin", 128ull << 20));
+    pc::IndexUpdate gone;
+    gone.slot = 12;
+    step(gone);
+    const auto files = f.api->handle("space_new_files", json::object());
+    EXPECT_EQ(files["items"].size(), 3u) << files.dump() << f.api->status().dump();
+}
+

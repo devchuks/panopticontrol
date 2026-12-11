@@ -376,7 +376,9 @@ void live_check(const pc::DataDir& data, const std::string& folder, pc::Rotating
     fs::remove(b);
     wait_for("deleted", [&] { return find("live-check")["total"] == 0; });
     std::printf("Recorded big changes (live status %s):\n", api.status()["live"].dump().c_str());
-    for (const auto& e : api.handle("space_new_files", json::object())["items"]) {
+    // Keep the reply alive: in a range-for, a member of a temporary would dangle (before C++23).
+    const auto recorded = api.handle("space_new_files", json::object());
+    for (const auto& e : recorded["items"]) {
         std::printf("  %-8s %8.1f MB  %s\n", e["kind"].get<std::string>().c_str(), e["delta"].get<double>() / 1048576.0,
                     e["path"].get<std::string>().c_str());
     }
