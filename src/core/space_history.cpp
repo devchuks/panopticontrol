@@ -203,11 +203,12 @@ void SpaceHistory::add_events(const std::vector<FileEvent>& events) {
     t.commit();
 }
 
-std::vector<FileEvent> SpaceHistory::events(std::int64_t since, std::size_t limit) const {
+std::vector<FileEvent> SpaceHistory::events(std::int64_t since, std::size_t limit, std::uint64_t min_bytes) const {
     std::lock_guard lock(impl_->mutex);
     Statement s(impl_->db.get(),
-                "SELECT time,path,kind,size,delta FROM file_event WHERE time>=?1 ORDER BY abs(delta) DESC LIMIT ?2");
-    s.integer(1, since).integer(2, static_cast<std::int64_t>(limit));
+                "SELECT time,path,kind,size,delta FROM file_event WHERE time>=?1 AND abs(delta)>=?3 "
+                "ORDER BY abs(delta) DESC LIMIT ?2");
+    s.integer(1, since).integer(2, static_cast<std::int64_t>(limit)).integer(3, static_cast<std::int64_t>(min_bytes));
     std::vector<FileEvent> out;
     while (s.row()) out.push_back({s.i64(0), s.str(1), s.str(2), s.u64(3), s.i64(4)});
     return out;

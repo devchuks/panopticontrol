@@ -8,6 +8,7 @@ import '../format.dart';
 import '../service.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import '../window_settings.dart';
 
 String _signedBytes(num delta) => delta >= 0 ? '+${formatBytes(delta)}' : '−${formatBytes(-delta)}';
 
@@ -32,7 +33,10 @@ class SpaceHistorySection extends StatefulWidget {
 
 class _SpaceHistorySectionState extends State<SpaceHistorySection> {
   static const _periods = {'hour': 'Last hour', 'day': '24 hours', 'week': '7 days', 'month': '30 days'};
+  static const _sizes = {10 << 20: '10 MB', 100 << 20: '100 MB', 500 << 20: '500 MB', 1 << 30: '1 GB'};
+  static const _sizeKey = 'space_big_changes_min_bytes';
   String _period = 'day';
+  int _minBytes = WindowSettings.current?.loadInt(_sizeKey) ?? (500 << 20);
   Json? _growth;
   List<Map>? _newFiles;
   List<Map>? _watches;
@@ -73,10 +77,13 @@ class _SpaceHistorySectionState extends State<SpaceHistorySection> {
   Future<void> _loadAll() async {
     ++_asked;
     await _loadGrowth();
-    await _ask('space_new_files', {'days': 7, 'limit': 20}, (r) => _newFiles = List<Map>.from(r['items'] as List));
+    await _loadNewFiles();
     await _loadWatches();
     await _loadSeries();
   }
+
+  Future<void> _loadNewFiles() => _ask('space_new_files', {'days': 7, 'limit': 20, 'min_bytes': _minBytes},
+      (r) => _newFiles = List<Map>.from(r['items'] as List));
 
   Future<void> _loadGrowth() =>
       _ask('space_growth', {'period': _period, 'limit': 8}, (r) => _growth = r);
@@ -177,10 +184,24 @@ class _SpaceHistorySectionState extends State<SpaceHistorySection> {
     final items = _newFiles;
     return Panel(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const CardHeader('Big file changes, last 7 days', trailing: '10 MB or more'),
+        const CardHeader('Big file changes, last 7 days'),
+        const SizedBox(height: 6),
+        Wrap(spacing: 6, children: [
+          for (final e in _sizes.entries)
+            ChipButton(
+              label: '${e.value}+',
+              selected: _minBytes == e.key,
+              onTap: () {
+                setState(() => _minBytes = e.key);
+                WindowSettings.current?.saveInt(_sizeKey, e.key);
+                _loadNewFiles();
+              },
+            ),
+        ]),
         const SizedBox(height: 4),
         if (items == null) _status('space_new_files', 'Loading…'),
-        if (items != null && items.isEmpty) const EmptyRow('None yet. Files of 10 MB or more show here as they appear.'),
+        if (items != null && items.isEmpty)
+          EmptyRow('None yet. Files that change by ${_sizes[_minBytes] ?? formatBytes(_minBytes)} or more show here.'),
         for (final e in items ?? const [])
           Tooltip(
             message: e['path'] as String,

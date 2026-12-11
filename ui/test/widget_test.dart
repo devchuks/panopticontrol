@@ -512,6 +512,7 @@ void main() {
     expect(find.textContaining('C: +1.0 GB since'), findsOneWidget);
     expect(find.text(r'C:\Users'), findsOneWidget);
     expect(find.text('game.iso'), findsOneWidget);
+    expect(t.ofType('request').firstWhere((r) => r['method'] == 'space_new_files')['params']['min_bytes'], 500 << 20);
     expect(find.text('Nothing shrank.'), findsOneWidget);
     expect(find.text('No watched folders.'), findsOneWidget);
     expect(find.byType(Sparkline), findsOneWidget);
@@ -522,6 +523,14 @@ void main() {
     answer(t, 'space_growth', {'since': null, 'grew': [], 'freed': []});
     await tester.pump();
     expect(find.textContaining('No history this far back yet'), findsOneWidget);
+
+    await tester.tap(find.text('1 GB+'));
+    await tester.pump();
+    expect(t.ofType('request').last['method'], 'space_new_files');
+    expect(t.ofType('request').last['params']['min_bytes'], 1 << 30);
+    answer(t, 'space_new_files', {'items': []});
+    await tester.pump();
+    expect(find.textContaining('change by 1 GB or more'), findsOneWidget);
 
     await tester.tap(find.textContaining('Watch this folder'));
     await tester.pump();

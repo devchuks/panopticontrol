@@ -73,7 +73,8 @@ public:
     std::optional<SpaceTotal> folder_at(const std::string& path, std::int64_t time) const;
 
     void add_events(const std::vector<FileEvent>& events);
-    std::vector<FileEvent> events(std::int64_t since, std::size_t limit) const;  // biggest change first
+    // Biggest change first; only changes of at least min_bytes either way.
+    std::vector<FileEvent> events(std::int64_t since, std::size_t limit, std::uint64_t min_bytes = 0) const;
 
     void watch(const std::string& path, std::uint64_t alert_bytes, std::int64_t now);
     bool unwatch(const std::string& path);

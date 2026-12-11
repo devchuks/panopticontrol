@@ -627,7 +627,7 @@ nlohmann::json FileIndexApi::handle_space(const std::string& method, const nlohm
     if (method == "space_new_files") {
         const auto limit = std::min<std::size_t>(static_cast<std::size_t>(number_param(p, "limit", 50)), max_page);
         auto items = nlohmann::json::array();
-        for (const auto& e : h.events(days(7), limit)) {
+        for (const auto& e : h.events(days(7), limit, number_param(p, "min_bytes", 0))) {
             items.push_back({{"time", e.time}, {"path", e.path}, {"kind", e.kind}, {"size", e.size}, {"delta", e.delta}});
         }
         return {{"items", std::move(items)}};

@@ -50,6 +50,9 @@ TEST_F(SpaceHistoryTest, BigFileEventsComeBackBiggestChangeFirst) {
     ASSERT_EQ(events.size(), 2u);
     EXPECT_EQ(events[0].path, "C:\\old.zip");
     EXPECT_EQ(events[1].kind, "new");
+    const auto big = h.events(t0 - 10, 10, 6'000);
+    ASSERT_EQ(big.size(), 1u);
+    EXPECT_EQ(big[0].path, "C:\\old.zip");
 }
 
 TEST_F(SpaceHistoryTest, WatchedFoldersAndSavedSearchesSurviveARestart) {
