@@ -232,6 +232,48 @@ TEST(SensorHelperPayload, RejectsMalformedOrOversizedMessages) {
     unknown_driver["cpu_driver"] = "winring0";
     EXPECT_FALSE(platform::parse_sensor_sample(unknown_driver.dump()));
 }
+
+TEST(SensorHelperPayload, AcceptsOnlyKnownFanStates) {
+    const auto valid = nlohmann::json::parse(R"({"sampled_at":5,"library_available":true,"readings":[],
+        "nvidia_clock_events":null,"lenovo_power_mode":null})");
+    // An older helper sends no fan_state at all; a newer one sends null until its first read.
+    EXPECT_TRUE(platform::parse_sensor_sample(valid.dump()));
+    for (const nlohmann::json state : {nlohmann::json(nullptr), nlohmann::json("ready"),
+                                       nlohmann::json("access_denied"), nlohmann::json("unavailable")}) {
+        auto with_state = valid;
+        with_state["fan_state"] = state;
+        EXPECT_TRUE(platform::parse_sensor_sample(with_state.dump())) << state.dump();
+    }
+    for (const nlohmann::json state : {nlohmann::json("needs_admin"), nlohmann::json(1)}) {
+        auto with_state = valid;
+        with_state["fan_state"] = state;
+        EXPECT_FALSE(platform::parse_sensor_sample(with_state.dump())) << state.dump();
+    }
+}
+
+TEST(SensorHelperPayload, LenovoFanRowsPassThroughWithZeroRpmAndTheReadingCap) {
+    auto sample = nlohmann::json::parse(R"({"sampled_at":5,"library_available":true,"readings":[
+        {"id":"/lenovo/fan/1","device_id":"/lenovo","device_kind":"Motherboard","device_name":"Lenovo",
+         "name":"Fan 1","unit":"rpm","value":2400},
+        {"id":"/lenovo/fan/2","device_id":"/lenovo","device_kind":"Motherboard","device_name":"Lenovo",
+         "name":"Fan 2","unit":"rpm","value":0}],
+        "nvidia_clock_events":null,"lenovo_power_mode":null,"fan_state":"ready"})");
+    const auto parsed = platform::parse_sensor_sample(sample.dump());
+    ASSERT_TRUE(parsed);
+    const auto json = ipc::hardware_to_json(HardwareSnapshot{}, parsed);
+    EXPECT_EQ(json["sensors"]["fan_state"], "ready");
+    ASSERT_EQ(json["sensors"]["readings"].size(), 2u);
+    EXPECT_EQ(json["sensors"]["readings"][0]["unit"], "rpm");
+    EXPECT_EQ(json["sensors"]["readings"][0]["value"], 2400);
+    // A stopped fan is a real reading, not a missing one.
+    EXPECT_EQ(json["sensors"]["readings"][1]["value"], 0);
+
+    const auto row = sample["readings"][0];
+    while (sample["readings"].size() < 128) sample["readings"].push_back(row);
+    EXPECT_TRUE(platform::parse_sensor_sample(sample.dump()));
+    sample["readings"].push_back(row);
+    EXPECT_FALSE(platform::parse_sensor_sample(sample.dump()));
+}
 #endif
 
 }  // namespace

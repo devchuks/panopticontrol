@@ -25,6 +25,7 @@ catch (Exception error) when (IsReadFailure(error))
 string cpuDriver = !PawnIoInstalled() ? "not_installed" : IsElevated() ? "ready" : "needs_admin";
 using var nvidia = NvidiaClockEvents.Open();
 long nextLenovo = 0;
+var fans = new LenovoFans();
 string? powerMode = null;
 try
 {
@@ -32,7 +33,9 @@ try
     using var input = Console.OpenStandardInput();
     while (input.ReadByte() == 's')
     {
-        var readings = new List<SensorReading>();
+        // Fans first, so the 128-row cap never squeezes them out.
+        var (fanRows, fanState) = fans.Latest(Environment.TickCount64);
+        var readings = new List<SensorReading>(fanRows);
         if (libraryAvailable)
         {
             foreach (var device in computer.Hardware)
@@ -55,7 +58,7 @@ try
             nextLenovo = now + 60_000;
         }
         var snapshot = new SensorSnapshot(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            libraryAvailable, cpuDriver, readings, nvidia?.Read(), powerMode);
+            libraryAvailable, cpuDriver, readings, nvidia?.Read(), powerMode, fanState);
         Console.WriteLine(JsonSerializer.Serialize(snapshot, jsonOptions));
     }
 }
@@ -164,4 +167,4 @@ sealed record SensorReading(string Id, string DeviceId, string DeviceKind, strin
     string Name, string Unit, float Value);
 
 sealed record SensorSnapshot(long SampledAt, bool LibraryAvailable, string CpuDriver, List<SensorReading> Readings,
-    List<ClockEvent>? NvidiaClockEvents, string? LenovoPowerMode);
+    List<ClockEvent>? NvidiaClockEvents, string? LenovoPowerMode, string? FanState);

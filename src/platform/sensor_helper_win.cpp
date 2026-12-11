@@ -59,6 +59,10 @@ std::optional<nlohmann::json> parse_sensor_sample(std::string_view text) {
     // Optional so an older helper still works; when present it is one of three known states.
     if (cpu_driver != sample.end() && !(cpu_driver->is_null() || *cpu_driver == "not_installed" ||
         *cpu_driver == "needs_admin" || *cpu_driver == "ready")) return {};
+    // Lenovo fan source, also optional: null until the helper's first fan read finishes.
+    const auto fan_state = sample.find("fan_state");
+    if (fan_state != sample.end() && !(fan_state->is_null() || *fan_state == "ready" ||
+        *fan_state == "access_denied" || *fan_state == "unavailable")) return {};
     for (const auto& reading : *readings) {
         if (!reading.is_object()) return {};
         for (const auto* field : {"id", "device_id", "device_kind", "device_name", "name", "unit"}) {
