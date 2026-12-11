@@ -362,6 +362,10 @@ void live_check(const pc::DataDir& data, const std::string& folder, pc::Rotating
     std::printf("Changes in %s:\n", u8(dir).c_str());
     write_mb(a, 64, false);
     wait_for("new 64 MB file", [&] { return find("live-check.bin")["total"] == 1; });
+    if (const auto r = find("live-check.bin"); r["total"] == 1) {
+        std::printf("    seen as: size %s, on disk %s\n", r["items"][0]["size"].dump().c_str(),
+                    r["items"][0]["allocated"].dump().c_str());
+    }
     write_mb(a, 64, true);
     wait_for("grown to 128 MB", [&] {
         const auto r = find("live-check.bin");
@@ -371,7 +375,7 @@ void live_check(const pc::DataDir& data, const std::string& folder, pc::Rotating
     wait_for("renamed", [&] { return find("live-check-renamed")["total"] == 1 && find("live-check.bin")["total"] == 0; });
     fs::remove(b);
     wait_for("deleted", [&] { return find("live-check")["total"] == 0; });
-    std::printf("Recorded big changes:\n");
+    std::printf("Recorded big changes (live status %s):\n", api.status()["live"].dump().c_str());
     for (const auto& e : api.handle("space_new_files", json::object())["items"]) {
         std::printf("  %-8s %8.1f MB  %s\n", e["kind"].get<std::string>().c_str(), e["delta"].get<double>() / 1048576.0,
                     e["path"].get<std::string>().c_str());

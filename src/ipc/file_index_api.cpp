@@ -475,7 +475,9 @@ void FileIndexApi::record_changes(const std::vector<FileChange>& changes, std::i
     }
     try {
         options_.history->add_events(events);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        std::lock_guard lock(mutex_);
+        live_error_ = std::string("big file changes not saved: ") + e.what();
         // History is best effort: a full or locked database must not stop live updates.
     }
 }
@@ -539,7 +541,9 @@ void FileIndexApi::record_hour() {
             if (grew >= static_cast<std::int64_t>(w.alert_bytes)) h.add_alert({time, w.path, grew});
         }
         h.maintain(time);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        std::lock_guard lock(mutex_);
+        live_error_ = std::string("hourly space totals not saved: ") + e.what();
     }
     std::lock_guard lock(mutex_);
     recorded_hour_ = hour;
