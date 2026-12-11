@@ -46,18 +46,24 @@ add_library(panopticore STATIC
   src/core/file_types.cpp
   src/core/gpu_usage.cpp
   src/core/hardware.cpp
+  src/core/health.cpp
+  src/core/winget_list.cpp
   src/ipc/protocol.cpp
   src/ipc/hub.cpp
   src/ipc/payloads.cpp
   src/ipc/file_index_api.cpp
   src/ipc/hardware_payload.cpp
+  src/ipc/health_api.cpp
 )
 if(WIN32)
   target_sources(panopticore PRIVATE
     src/platform/platform_win.cpp src/platform/windows_source.cpp src/platform/windows_process_source.cpp src/platform/windows_volume.cpp src/platform/windows_change_journal.cpp
     src/platform/pipe_security_win.cpp src/platform/pipe_server_win.cpp src/platform/pipe_client_win.cpp
-    src/platform/tray_win.cpp src/platform/windows_hardware.cpp src/platform/sensor_helper_win.cpp)
-  target_link_libraries(panopticore PRIVATE advapi32 dxgi iphlpapi pdh powrprof setupapi shell32 user32 winmm wintrust)
+    src/platform/tray_win.cpp src/platform/windows_hardware.cpp src/platform/sensor_helper_win.cpp
+    src/platform/windows_events.cpp src/platform/windows_inventory.cpp src/platform/windows_update.cpp
+    src/platform/windows_diagnostics.cpp src/platform/windows_health_probe.cpp)
+  target_link_libraries(panopticore PRIVATE advapi32 cfgmgr32 dxgi iphlpapi ole32 oleaut32 pdh powrprof
+    runtimeobject setupapi shell32 tbs user32 wbemuuid wer wevtapi winmm wintrust wscapi wuguid)
   # Windows 10+ APIs, no min/max macros, no rarely used headers.
   target_compile_definitions(panopticore PUBLIC
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)

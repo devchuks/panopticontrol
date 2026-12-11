@@ -41,6 +41,8 @@ add_executable(panopticontrol_tests
   test_file_index_api.cpp
   test_gpu_usage.cpp
   test_hardware.cpp
+  test_health.cpp
+  test_health_api.cpp
   test_stop_signal.cpp
   test_store_app.cpp
   test_protocol.cpp

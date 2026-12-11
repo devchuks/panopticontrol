@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hardware.h"
+#include "core/health.h"
 #include "core/reading_loop.h"
 #include "core/process_monitor.h"
 
@@ -26,6 +27,13 @@ struct MetricHistoryPoint {
     MetricTotal total;
 };
 
+struct TimedMetric {
+    std::int64_t start;
+    HistoryResolution resolution;
+    Metric metric;
+    MetricTotal total;
+};
+
 struct SensorHistoryPoint {
     std::string series;
     std::int64_t start;  // bucket start, a multiple of the bucket width
@@ -43,6 +51,16 @@ public:
     void maintain(std::int64_t now);
     std::optional<MetricTotal> read(HistoryResolution resolution, std::int64_t start, Metric metric);
     std::vector<ProcessMinute> recent_process_minutes();
+    std::vector<ProcessMinute> process_minutes(std::int64_t from, std::int64_t to);
+    std::vector<TimedMetric> metrics_in_range(std::int64_t from, std::int64_t to, unsigned limit);
+
+    void import_health(const HealthBatch& batch);
+    HealthSourceState health_source(const std::string& name);
+    HealthPage health_events(std::int64_t from, std::int64_t to, const std::string& kind,
+                             std::optional<HealthCursor> before, std::size_t limit);
+    nlohmann::json health_counts(std::int64_t from, std::int64_t to);
+    HealthRecord save_health_bookmark(std::int64_t now, const std::string& note,
+                                      const std::string& request_key);
     std::vector<MetricHistoryPoint> recent_metric(HistoryResolution resolution, Metric metric,
                                                   unsigned limit);
 
