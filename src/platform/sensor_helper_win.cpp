@@ -50,11 +50,15 @@ std::optional<nlohmann::json> parse_sensor_sample(std::string_view text) {
     const auto readings = sample.find("readings");
     const auto clocks = sample.find("nvidia_clock_events");
     const auto power_mode = sample.find("lenovo_power_mode");
+    const auto cpu_driver = sample.find("cpu_driver");
     if (timestamp == sample.end() || !timestamp->is_number_integer() ||
         library == sample.end() || !library->is_boolean() ||
         readings == sample.end() || !readings->is_array() || readings->size() > 128 ||
         clocks == sample.end() || !(clocks->is_null() || (clocks->is_array() && clocks->size() <= 32)) ||
         power_mode == sample.end() || !(power_mode->is_string() || power_mode->is_null())) return {};
+    // Optional so an older helper still works; when present it is one of three known states.
+    if (cpu_driver != sample.end() && !(cpu_driver->is_null() || *cpu_driver == "not_installed" ||
+        *cpu_driver == "needs_admin" || *cpu_driver == "ready")) return {};
     for (const auto& reading : *readings) {
         if (!reading.is_object()) return {};
         for (const auto* field : {"id", "device_id", "device_kind", "device_name", "name", "unit"}) {
