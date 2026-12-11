@@ -11,7 +11,7 @@ namespace pc {
 enum class Metric : std::size_t {
     cpu, memory_used, battery, receive, send, battery_design_wh, battery_full_charge_wh,
     battery_wear_percent, battery_rate_w, battery_plugged_fraction, battery_charging_fraction,
-    battery_at_full_fraction, count
+    battery_at_full_fraction, disk_used_percent, count
 };
 
 constexpr std::size_t metric_index(Metric metric) { return static_cast<std::size_t>(metric); }

@@ -29,6 +29,7 @@
 #include "ipc/hub.h"
 #include "ipc/hardware_payload.h"
 #include "ipc/network_api.h"
+#include "ipc/health_api.h"
 #include "ipc/payloads.h"
 #include "platform/pipe_server_win.h"
 #include "platform/tray_win.h"
@@ -37,6 +38,7 @@
 #include "platform/windows_change_journal.h"
 #include "platform/windows_hardware.h"
 #include "platform/windows_network.h"
+#include "platform/windows_health_probe.h"
 #include "platform/sensor_helper_win.h"
 #include "platform/windows_volume.h"
 
@@ -400,6 +402,67 @@ void live_check(const pc::DataDir& data, const std::string& folder, pc::Rotating
     api.cancel_and_wait();
 }
 
+nlohmann::json health_live_reading(const pc::Reading& reading, const pc::ProcessPoll& processes,
+                                  bool want_security, bool want_slowdown) {
+    using nlohmann::json;
+    json sample{{"cpu_percent", reading.cpu_percent ? json(*reading.cpu_percent) : json(nullptr)},
+                {"memory_used_percent", nullptr}};
+    if (reading.memory && reading.memory->total > 0) {
+        sample["memory_used_percent"] = 100.0 * static_cast<double>(reading.memory->used) /
+                                        static_cast<double>(reading.memory->total);
+    }
+    if (want_security) {
+        auto rows = json::array();
+        int checked = 0;
+        for (const auto& process : processes.tree) {
+            switch (process.signature.status) {
+            case pc::SignatureStatus::unsigned_file:
+                if (rows.size() < 25) {
+                    rows.push_back({{"pid", process.id.pid}, {"name", process.name}, {"path", process.path}});
+                }
+                [[fallthrough]];
+            case pc::SignatureStatus::signed_file:
+            case pc::SignatureStatus::store_app:
+                ++checked;
+                break;
+            default:
+                break;
+            }
+        }
+        sample["unsigned_processes"] = std::move(rows);
+        sample["checked_signatures"] = checked;
+    }
+    if (want_slowdown) {
+        std::vector<const pc::ProcessRow*> rows;
+        rows.reserve(processes.tree.size());
+        for (const auto& process : processes.tree) {
+            rows.push_back(&process);
+        }
+        const auto length = std::min<std::size_t>(rows.size(), 8);
+        const auto middle = rows.begin() + static_cast<std::ptrdiff_t>(length);
+        const auto leaders = [&](bool by_cpu) {
+            const auto score = [by_cpu](const pc::ProcessRow* p) {
+                return by_cpu ? p->cpu_percent.value_or(0) : static_cast<double>(p->ram_bytes.value_or(0));
+            };
+            std::partial_sort(rows.begin(), middle, rows.end(),
+                              [&](const auto* a, const auto* b) { return score(a) > score(b); });
+            auto list = json::array();
+            for (auto i = rows.begin(); i != middle; ++i) {
+                const auto& p = **i;
+                if (score(&p) > 0) {
+                    list.push_back({{"pid", p.id.pid}, {"name", p.name},
+                                    {"cpu_percent", p.cpu_percent ? json(*p.cpu_percent) : json(nullptr)},
+                                    {"ram_bytes", p.ram_bytes ? json(*p.ram_bytes) : json(nullptr)}});
+                }
+            }
+            return list;
+        };
+        sample["cpu_leaders"] = leaders(true);
+        sample["memory_leaders"] = leaders(false);
+    }
+    return sample;
+}
+
 void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::RotatingLog& log,
                       const Options& options) {
     const bool show_processes = options.show_processes;
@@ -525,10 +588,28 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         });
     file_list_memory.set([&index_api] { return index_api.held_bytes(); });
     ClearFileListMemory clear_file_list_memory;  // destroyed before index_api
+    std::mutex health_live_mutex;
+    auto health_live = nlohmann::json::object();
+    ipc::HealthApi health_api(
+        pool, stop, history, history_mutex, space_history.get(),
+        [&stop](std::string_view name, const HealthSourceState& previous, std::int64_t now) {
+            return platform::collect_windows_health(name, previous, now, stop);
+        },
+        [] {
+            return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count();
+        },
+        [&] {
+            std::lock_guard lock(health_live_mutex);
+            auto sample = health_live;
+            sample["uptime_seconds"] = GetTickCount64() / 1000;
+            return sample;
+        },
+        [&log](const std::string& line) { log.warn(line); });
     std::vector<std::string> methods{"system_info", "process_history", "status", "refresh", "hardware",
                                      "battery_history", "sensor_history"};
     methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
     methods.insert(methods.end(), ipc::NetworkApi::methods().begin(), ipc::NetworkApi::methods().end());
+    methods.insert(methods.end(), ipc::HealthApi::methods().begin(), ipc::HealthApi::methods().end());
 
     ipc::Hub hub(
         {"readings", "processes", "status", "hardware", ipc::FileIndexApi::topic, ipc::NetworkApi::topic,
@@ -541,6 +622,9 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 auto result = network.handle(method, params);
                 stop.wake();
                 return result;
+            }
+            if (health_api.handles(method)) {
+                return health_api.handle(method, params);
             }
             if (method == "refresh") {
                 // The window's refresh button: take readings now instead of at the next 5 s tick.
@@ -729,6 +813,13 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                     checking.reset();
                 }
                 const auto process_result = processes.poll();
+                const bool health_security = health_api.security_active();
+                {
+                    auto sample = health_live_reading(result.current, process_result, health_security,
+                                                      health_api.slowdown_active());
+                    std::lock_guard lock(health_live_mutex);
+                    health_live = std::move(sample);
+                }
                 print_reading(result.current);
                 // Publish only what someone on the pipe asked for; with the window closed this
                 // builds no JSON at all.
@@ -749,7 +840,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 if (show_processes) {
                     print_processes(process_result);
                 }
-                if (show_processes || processes_wanted) {
+                if (show_processes || processes_wanted || health_security) {
                     if (!checking) {
                         if (const auto id = processes.next_signature()) {
                             auto task = std::make_shared<std::packaged_task<ProcessSignature()>>(
@@ -765,6 +856,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 save(result.completed, process_result.completed, battery_minute, sensor_minute);
             });
         }
+        health_api.tick();
         const bool fast_poll = hub.has_subscribers("hardware") || hub.has_subscribers(ipc::NetworkApi::topic) ||
                                hub.has_subscribers(ipc::NetworkApi::diagnostic_topic);
         stop.wait_for(fast_poll ? 1s : 5s);
@@ -795,6 +887,12 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
     using namespace pc;
+
+#ifdef _WIN32
+    if (argc > 1 && std::string_view(argv[1]) == "--internal-health-probe") {
+        return argc == 4 ? platform::run_windows_health_probe(argv[2], argv[3]) : 1;
+    }
+#endif
 
     // 1. Only one copy. Checked before anything else, so a second copy touches nothing.
     auto instance_lock = platform::SingleInstanceLock::try_acquire("Panopticontrol.SingleInstance");

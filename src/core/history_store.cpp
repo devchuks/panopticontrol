@@ -6,6 +6,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace pc {
 namespace {
@@ -144,6 +145,74 @@ void prune(sqlite3* db) {
     )sql");
 }
 
+std::string bounded_text(std::string_view value, std::size_t max_bytes) {
+    auto length = std::min(value.size(), max_bytes);
+    if (length < value.size()) {
+        while (length > 0 && (static_cast<unsigned char>(value[length]) & 0xc0) == 0x80) {
+            --length;
+        }
+    }
+    return std::string(value.substr(0, length));
+}
+
+std::string json_text(const nlohmann::json& value) {
+    return value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+void bind_event(Statement& statement, const std::string& source, const HealthEvent& event) {
+    statement.text(1, source);
+    statement.text(2, event.key);
+    statement.integer(3, event.time);
+    statement.text(4, event.kind);
+    statement.text(5, bounded_text(event.provider, 160));
+    if (event.code) {
+        statement.integer(6, *event.code);
+    } else {
+        statement.null(6);
+    }
+    statement.text(7, bounded_text(event.title, 384));
+    statement.text(8, bounded_text(event.detail, 1536));
+    const auto facts = event.facts.is_object() ? json_text(event.facts) : std::string("{}");
+    statement.text(9, facts.size() <= 2048 ? facts : "{}");
+}
+
+HealthRecord read_health_event(const Statement& query) {
+    HealthEvent event;
+    event.key = query.get_text(2);
+    event.time = query.get_integer(3);
+    event.kind = query.get_text(4);
+    event.provider = query.get_text(5);
+    if (!query.is_null(6)) {
+        event.code = query.get_integer(6);
+    }
+    event.title = query.get_text(7);
+    event.detail = query.get_text(8);
+    event.facts = nlohmann::json::parse(query.get_text(9));
+    return {query.get_integer(0), query.get_text(1), std::move(event)};
+}
+
+std::vector<ProcessMinute> read_process_minutes(Statement& query) {
+    std::vector<ProcessMinute> minutes;
+    while (query.row()) {
+        const auto start = query.get_integer(0);
+        if (minutes.empty() || minutes.back().start != start) {
+            minutes.push_back({start, {}});
+        }
+        ProcessUsage usage;
+        usage.id = {static_cast<std::uint32_t>(query.get_integer(1)),
+                    static_cast<std::uint64_t>(query.get_integer(2))};
+        usage.name = query.get_text(3);
+        if (!query.is_null(4)) {
+            usage.cpu_percent = query.get_real(4);
+        }
+        if (!query.is_null(5)) {
+            usage.ram_bytes = static_cast<std::uint64_t>(query.get_integer(5));
+        }
+        minutes.back().leaders.push_back(std::move(usage));
+    }
+    return minutes;
+}
+
 struct RollUpSql {
     const char* first;   // ?1 resolution, ?2 cutoff
     const char* merge;   // ?1 parent width, ?2 start, ?3 child resolution, ?4 end
@@ -215,6 +284,7 @@ struct HistoryStore::Impl {
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db{nullptr, &sqlite3_close};
     int max_pages = 0;
     bool network_ready = false;
+    bool health_ready = false;
 
     Impl(const std::filesystem::path& database, HistoryLimits limits)
         : file_limit(limits.database_bytes, limits.journal_bytes) {
@@ -291,6 +361,34 @@ struct HistoryStore::Impl {
                 ) WITHOUT ROWID;
             )sql");
             network_ready = true;
+        }
+        return db.get();
+    }
+
+    sqlite3* health_db() {
+        if (!health_ready) {
+            Transaction transaction(db.get());
+            exec(db.get(), R"sql(
+                CREATE TABLE IF NOT EXISTS health_event(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL, source_key TEXT NOT NULL, time INTEGER NOT NULL,
+                    kind TEXT NOT NULL, provider TEXT NOT NULL, code INTEGER,
+                    title TEXT NOT NULL, detail TEXT NOT NULL, facts TEXT NOT NULL,
+                    UNIQUE(source, source_key)
+                );
+                CREATE INDEX IF NOT EXISTS health_event_time ON health_event(time, id);
+                CREATE INDEX IF NOT EXISTS health_event_kind ON health_event(kind, time, id);
+                CREATE TABLE IF NOT EXISTS health_source(
+                    name TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    attempted_at INTEGER NOT NULL,
+                    observed_at INTEGER,
+                    cursor TEXT NOT NULL,
+                    data TEXT
+                ) WITHOUT ROWID;
+            )sql");
+            transaction.commit();
+            health_ready = true;
         }
         return db.get();
     }
@@ -521,25 +619,213 @@ std::vector<ProcessMinute> HistoryStore::recent_process_minutes() {
         WHERE start IN (SELECT DISTINCT start FROM process_history ORDER BY start DESC LIMIT 5)
         ORDER BY start DESC,cpu DESC,ram DESC,pid,started
     )sql");
-    std::vector<ProcessMinute> minutes;
+    return read_process_minutes(query);
+}
+
+std::vector<ProcessMinute> HistoryStore::process_minutes(std::int64_t from, std::int64_t to) {
+    Statement query(impl_->db.get(), R"sql(
+        SELECT start,pid,started,name,cpu,ram FROM process_history
+        WHERE start>=?1 AND start<?2 ORDER BY start,pid,started
+    )sql");
+    query.integer(1, from);
+    query.integer(2, to);
+    return read_process_minutes(query);
+}
+
+std::vector<TimedMetric> HistoryStore::metrics_in_range(std::int64_t from, std::int64_t to, unsigned limit) {
+    Statement query(impl_->db.get(), R"sql(
+        SELECT start,resolution,metric,sum,count FROM history
+        WHERE start>?1-86400 AND start<?2 AND start+resolution>?1
+        ORDER BY start DESC, metric LIMIT ?3
+    )sql");
+    query.integer(1, from);
+    query.integer(2, to);
+    query.integer(3, limit);
+    std::vector<TimedMetric> points;
     while (query.row()) {
-        const auto start = query.get_integer(0);
-        if (minutes.empty() || minutes.back().start != start) {
-            minutes.push_back({start, {}});
-        }
-        ProcessUsage usage;
-        usage.id = {static_cast<std::uint32_t>(query.get_integer(1)),
-                    static_cast<std::uint64_t>(query.get_integer(2))};
-        usage.name = query.get_text(3);
-        if (!query.is_null(4)) {
-            usage.cpu_percent = query.get_real(4);
-        }
-        if (!query.is_null(5)) {
-            usage.ram_bytes = static_cast<std::uint64_t>(query.get_integer(5));
-        }
-        minutes.back().leaders.push_back(std::move(usage));
+        points.push_back({query.get_integer(0), static_cast<HistoryResolution>(query.get_integer(1)),
+                          static_cast<Metric>(query.get_integer(2)), {query.get_real(3), query.get_integer(4)}});
     }
-    return minutes;
+    return points;
+}
+
+void HistoryStore::import_health(const HealthBatch& batch) {
+    const bool complete = batch.state == "ready" || batch.state == "empty";
+    const bool usable = complete || batch.state == "partial";
+    if (batch.source.empty() || batch.source.size() > 72 || batch.source == "bookmark" ||
+        batch.state.empty() || batch.state.size() > 28 || batch.checked_at < 0 ||
+        (batch.cursor && batch.cursor->size() > 8192) || batch.events.size() > health_batch_limit ||
+        (!usable && (batch.cursor || batch.data || !batch.events.empty()))) {
+        throw std::invalid_argument("Invalid health source batch");
+    }
+    const auto data = batch.data ? std::optional(json_text(*batch.data)) : std::nullopt;
+    if (data && data->size() > health_snapshot_bytes) {
+        throw std::invalid_argument("Health snapshot exceeds its cap");
+    }
+    auto* db = impl_->health_db();
+    Transaction transaction(db);
+    Statement expire(db, "DELETE FROM health_event WHERE time<?1 AND kind<>'bookmark'");
+    expire.integer(1, std::max<std::int64_t>(0, batch.checked_at - health_retention_seconds));
+    expire.row();
+
+    Statement insert(db, R"sql(
+        INSERT INTO health_event(source,source_key,time,kind,provider,code,title,detail,facts)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(source,source_key) DO NOTHING
+    )sql");
+    for (const auto& event : batch.events) {
+        if (event.time < 0 || event.key.empty() || event.key.size() > 1024 ||
+            health_kind_label(event.kind).empty() || event.kind == "bookmark") {
+            throw std::invalid_argument("Invalid timeline event");
+        }
+        if (event.time < batch.checked_at - health_retention_seconds) {
+            continue;
+        }
+        bind_event(insert, batch.source, event);
+        insert.row();
+        insert.reset();
+    }
+
+    Statement cap(db, R"sql(
+        DELETE FROM health_event WHERE id IN (
+            SELECT id FROM health_event WHERE kind<>'bookmark'
+            ORDER BY time DESC,id DESC LIMIT -1 OFFSET ?1
+        )
+    )sql");
+    cap.integer(1, health_event_limit);
+    cap.row();
+
+    Statement write(db, R"sql(
+        INSERT INTO health_source(name,state,attempted_at,observed_at,cursor,data)
+        VALUES(?1,?2,?3,?4,coalesce(?5,''),?6)
+        ON CONFLICT(name) DO UPDATE SET
+            state=excluded.state,
+            attempted_at=excluded.attempted_at,
+            observed_at=coalesce(excluded.observed_at,health_source.observed_at),
+            cursor=coalesce(?5,health_source.cursor),
+            data=coalesce(excluded.data,health_source.data)
+        WHERE excluded.attempted_at>=health_source.attempted_at
+    )sql");
+    write.text(1, batch.source);
+    write.text(2, batch.state);
+    write.integer(3, batch.checked_at);
+    if (complete) {
+        write.integer(4, batch.checked_at);
+    } else {
+        write.null(4);
+    }
+    if (batch.cursor) {
+        write.text(5, *batch.cursor);
+    } else {
+        write.null(5);
+    }
+    if (data) {
+        write.text(6, *data);
+    } else {
+        write.null(6);
+    }
+    write.row();
+    transaction.commit();
+}
+
+HealthSourceState HistoryStore::health_source(const std::string& name) {
+    Statement read(impl_->health_db(),
+                   "SELECT state,attempted_at,observed_at,cursor,data FROM health_source WHERE name=?1");
+    read.text(1, name);
+    HealthSourceState state{name, "not_checked", 0, std::nullopt, {}, nullptr};
+    if (read.row()) {
+        state.state = read.get_text(0);
+        state.attempted_at = read.get_integer(1);
+        if (!read.is_null(2)) {
+            state.observed_at = read.get_integer(2);
+        }
+        state.cursor = read.get_text(3);
+        if (!read.is_null(4)) {
+            state.data = nlohmann::json::parse(read.get_text(4));
+        }
+    }
+    return state;
+}
+
+HealthPage HistoryStore::health_events(std::int64_t from, std::int64_t to, const std::string& kind,
+                                       std::optional<HealthCursor> before, std::size_t limit) {
+    limit = std::clamp<std::size_t>(limit, 1, health_page_limit);
+    Statement read(impl_->health_db(), R"sql(
+        SELECT id,source,source_key,time,kind,provider,code,title,detail,facts FROM health_event
+        WHERE time>=?1 AND time<?2 AND (?3='' OR kind=?3) AND (time,id)<(?4,?5)
+        ORDER BY time DESC,id DESC LIMIT ?6
+    )sql");
+    read.integer(1, from);
+    read.integer(2, to);
+    read.text(3, kind);
+    read.integer(4, before ? before->time : to);
+    read.integer(5, before ? before->id : 0);
+    read.integer(6, static_cast<std::int64_t>(limit) + 1);
+    HealthPage page;
+    while (read.row()) {
+        if (page.records.size() == limit) {
+            const auto& last = page.records.back();
+            page.next = HealthCursor{last.event.time, last.id};
+            break;
+        }
+        page.records.push_back(read_health_event(read));
+    }
+    return page;
+}
+
+nlohmann::json HistoryStore::health_counts(std::int64_t from, std::int64_t to) {
+    Statement read(impl_->health_db(), "SELECT kind,count(*) FROM health_event "
+                                      "WHERE time>=?1 AND time<?2 GROUP BY kind");
+    read.integer(1, from);
+    read.integer(2, to);
+    auto counts = nlohmann::json::object();
+    while (read.row()) {
+        counts[read.get_text(0)] = read.get_integer(1);
+    }
+    return counts;
+}
+
+HealthRecord HistoryStore::save_health_bookmark(std::int64_t now, const std::string& note,
+                                                const std::string& request_key) {
+    if (now < 0 || note.size() > 512 || request_key.size() > 96) {
+        throw std::invalid_argument("Invalid bookmark");
+    }
+    auto* db = impl_->health_db();
+    Transaction transaction(db);
+    std::string key = request_key;
+    if (key.empty()) {
+        Statement random(db, "SELECT lower(hex(randomblob(16)))");
+        random.row();
+        key = random.get_text(0);
+    }
+    {
+        Statement find(db, R"sql(
+            SELECT id,source,source_key,time,kind,provider,code,title,detail,facts FROM health_event
+            WHERE source='bookmark' AND source_key=?1
+        )sql");
+        find.text(1, key);
+        if (find.row()) {
+            auto existing = read_health_event(find);
+            transaction.commit();
+            return existing;
+        }
+    }
+    Statement count(db, "SELECT count(*) FROM health_event WHERE kind='bookmark'");
+    count.row();
+    if (count.get_integer(0) >= static_cast<std::int64_t>(health_bookmark_limit)) {
+        throw std::length_error("Bookmark limit reached");
+    }
+    HealthEvent event{now, key, "bookmark", "Panopticontrol", std::nullopt, "Slowdown marked", note,
+                      nlohmann::json::object()};
+    Statement write(db, R"sql(
+        INSERT INTO health_event(source,source_key,time,kind,provider,code,title,detail,facts)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+    )sql");
+    bind_event(write, "bookmark", event);
+    write.row();
+    const auto id = sqlite3_last_insert_rowid(db);
+    transaction.commit();
+    return {id, "bookmark", std::move(event)};
 }
 
 std::optional<MetricTotal> HistoryStore::read(HistoryResolution resolution, std::int64_t start,
