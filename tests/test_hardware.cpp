@@ -223,6 +223,14 @@ TEST(SensorHelperPayload, RejectsMalformedOrOversizedMessages) {
     auto invalid = nlohmann::json::parse(valid);
     invalid["readings"][0]["value"] = "42";
     EXPECT_FALSE(platform::parse_sensor_sample(invalid.dump()));
+    for (const auto* state : {"not_installed", "needs_admin", "ready"}) {
+        auto with_driver = nlohmann::json::parse(valid);
+        with_driver["cpu_driver"] = state;
+        EXPECT_TRUE(platform::parse_sensor_sample(with_driver.dump())) << state;
+    }
+    auto unknown_driver = nlohmann::json::parse(valid);
+    unknown_driver["cpu_driver"] = "winring0";
+    EXPECT_FALSE(platform::parse_sensor_sample(unknown_driver.dump()));
 }
 #endif
 

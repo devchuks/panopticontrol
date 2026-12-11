@@ -306,7 +306,7 @@ void main() {
     expect(find.textContaining('GPU Hot Spot 79 °C'), findsOneWidget);
     expect(find.textContaining('Clock 1410 MHz · Power 42.5 W'), findsOneWidget);
     // The CPU's temperature and its 0 W package power are unreadable here, so both show "—".
-    expect(find.textContaining('needs a sensor driver'), findsOneWidget);
+    expect(find.text('CPU temperature needs the service started as administrator'), findsOneWidget);
     expect(find.textContaining('total 32% · Clock — · Power —'), findsOneWidget);
     expect(find.text('Disk 0 · health unreadable'), findsOneWidget);
     expect(find.textContaining('Disk 1 · 4% worn · 42 °C'), findsOneWidget);
@@ -333,6 +333,7 @@ void main() {
     expect(s.temperatures['/gpu-nvidia/0/temperature/0']?.values.length, 4);
     expect(find.text('63 °C'), findsOneWidget); // a CPU temperature, when the sensor provides one
     expect(find.text('None now'), findsOneWidget);
+    expect(find.textContaining('CPU temperature needs'), findsNothing);
     expect(t.ofType('request').where((r) => r['method'] == 'sensor_history').length,
         t.ofType('request').take(before).where((r) => r['method'] == 'sensor_history').length + 1); // 24 h peaks only
     for (var round = 0; round < 3; round++) {
@@ -344,6 +345,12 @@ void main() {
       await tester.pump();
     }
     expect(find.text('Live temperatures appear here'), findsNothing); // 4 live points are drawn
+    // Without the driver the card says what to install instead.
+    final noDriver = sampleHardware(cpuDriver: 'not_installed');
+    noDriver['sensors']['sampled_at'] = sampleNow + 3;
+    t.event('hardware', noDriver, seq: 5);
+    await tester.pump();
+    expect(find.textContaining('needs the PawnIO driver'), findsOneWidget);
     await tester.pumpWidget(const SizedBox()); // stops the page's 1-minute history timer
   });
 

@@ -8,7 +8,7 @@ Map<String, dynamic> _reading(String device, String kind, String deviceName, Str
     {'id': '$device/$id', 'device_id': device, 'device_kind': kind, 'device_name': deviceName, 'name': name,
      'unit': unit, 'value': value};
 
-Map<String, dynamic> sampleHardware({bool cpuTemperature = false, bool throttled = true}) => {
+Map<String, dynamic> sampleHardware({bool cpuTemperature = false, bool throttled = true, String? cpuDriver = 'needs_admin'}) => {
       'sampled_at': sampleNow,
       'battery': {
         'present': true, 'plugged_in': false, 'charging': false, 'charge_percent': 76, 'remaining_seconds': 5800,
@@ -26,6 +26,7 @@ Map<String, dynamic> sampleHardware({bool cpuTemperature = false, bool throttled
       'sensors': {
         'sampled_at': sampleNow - 1,
         'library_available': true,
+        'cpu_driver': cpuDriver,
         'readings': [
           if (cpuTemperature) _reading('/cpu/0', 'Cpu', 'Example CPU', 'Core (Tctl/Tdie)', 'celsius', 63.4, 'temperature/0'),
           for (var i = 1; i <= 16; i++)

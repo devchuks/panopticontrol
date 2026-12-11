@@ -1,4 +1,6 @@
 using System.Management;
+using System.Security.Principal;
+using Microsoft.Win32;
 using System.Security;
 using System.Text.Json;
 using LibreHardwareMonitor.Hardware;
@@ -18,6 +20,9 @@ catch (Exception error) when (IsReadFailure(error))
     libraryAvailable = false;
 }
 
+// Ryzen temperatures, clocks and power sit behind PCI config space, which only a kernel driver
+// can read. The library uses the PawnIO driver for that, and PawnIO answers administrators only.
+string cpuDriver = !PawnIoInstalled() ? "not_installed" : IsElevated() ? "ready" : "needs_admin";
 using var nvidia = NvidiaClockEvents.Open();
 long nextLenovo = 0;
 string? powerMode = null;
@@ -50,7 +55,7 @@ try
             nextLenovo = now + 60_000;
         }
         var snapshot = new SensorSnapshot(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            libraryAvailable, readings, nvidia?.Read(), powerMode);
+            libraryAvailable, cpuDriver, readings, nvidia?.Read(), powerMode);
         Console.WriteLine(JsonSerializer.Serialize(snapshot, jsonOptions));
     }
 }
@@ -92,6 +97,27 @@ static void ReadDevice(IHardware device, IHardware root, List<SensorReading> rea
         foreach (var child in device.SubHardware)
             ReadDevice(child, root, readings, depth + 1);
     }
+}
+
+static bool PawnIoInstalled()
+{
+    try
+    {
+        // The same check the library makes: PawnIO's setup registers an uninstall entry.
+        using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO");
+        return key?.GetValue("DisplayVersion") is string version && version.Length > 0;
+    }
+    catch (Exception error) when (IsReadFailure(error))
+    {
+        return false;
+    }
+}
+
+static bool IsElevated()
+{
+    using var identity = WindowsIdentity.GetCurrent();
+    return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
 }
 
 static string? ReadLenovoPowerMode()
@@ -137,5 +163,5 @@ static bool IsReadFailure(Exception error) => error is ManagementException or Un
 sealed record SensorReading(string Id, string DeviceId, string DeviceKind, string DeviceName,
     string Name, string Unit, float Value);
 
-sealed record SensorSnapshot(long SampledAt, bool LibraryAvailable, List<SensorReading> Readings,
+sealed record SensorSnapshot(long SampledAt, bool LibraryAvailable, string CpuDriver, List<SensorReading> Readings,
     List<ClockEvent>? NvidiaClockEvents, string? LenovoPowerMode);

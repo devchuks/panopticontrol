@@ -137,9 +137,7 @@ class _HardwarePageState extends State<HardwarePage> {
         _SensorCard(
           label: 'CPU · ${cpuName == null || cpuName.isEmpty ? 'processor' : cpuName}',
           device: cpu,
-          missing: sensors == null
-              ? null
-              : 'CPU temperature needs a sensor driver that is not installed',
+          missing: sensors == null ? null : _cpuMissing(sensors['cpu_driver']),
           chart: _chart(cpu, null),
           peak: _peak(_day, cpu?.mainId),
           extra: _CoreBars(cpu),
@@ -290,6 +288,14 @@ class _Device {
     return null;
   }
 }
+
+/// Why the CPU card has no temperature. The helper reports the state of the PawnIO driver,
+/// which the sensor library needs for CPU temperatures, clocks and power.
+String _cpuMissing(Object? driver) => switch (driver) {
+      'needs_admin' => 'CPU temperature needs the service started as administrator',
+      'ready' => 'CPU temperature unreadable right now',
+      _ => 'CPU temperature needs the PawnIO driver, which is not installed',
+    };
 
 class _SensorCard extends StatelessWidget {
   const _SensorCard(
