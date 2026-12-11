@@ -62,7 +62,15 @@ public static extern bool CreateProcess(string app, System.Text.StringBuilder cm
   uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
 [DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint ev, uint group);
 [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+[DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList(uint[] list, uint count);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint pid);
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
 '@
+
+# A console without a window (as agents use) is inherited and stays hidden; only no console at all
+# would make Windows open a visible one for the service.
+$noConsole = [Panopticontrol.Console]::GetConsoleProcessList((New-Object uint32[] 4), 4) -eq 0
 
 function Start-AppService {
     $saved = $env:LOCALAPPDATA
@@ -72,9 +80,12 @@ function Start-AppService {
         $si.cb = [Runtime.InteropServices.Marshal]::SizeOf($si)
         $pi = New-Object Panopticontrol.Console+PROCESS_INFORMATION
         $cmd = New-Object Text.StringBuilder "`"$exe`" --no-tray"
-        $CREATE_NEW_PROCESS_GROUP = 0x200
+        # Its own process group, so Ctrl+Break reaches only the service. With no console of our own,
+        # give the service a console without a window instead of a new visible one.
+        $flags = 0x200   # CREATE_NEW_PROCESS_GROUP
+        if ($noConsole) { $flags = $flags -bor 0x08000000 }   # CREATE_NO_WINDOW
         if (-not [Panopticontrol.Console]::CreateProcess($exe, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false,
-                $CREATE_NEW_PROCESS_GROUP, [IntPtr]::Zero, $root, [ref]$si, [ref]$pi)) {
+                $flags, [IntPtr]::Zero, $root, [ref]$si, [ref]$pi)) {
             $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             throw "Could not start the Batch 8 service (Windows error $code)."
         }
@@ -90,7 +101,19 @@ function Start-AppService {
 }
 
 function Stop-AppService($process) {
-    [void][Panopticontrol.Console]::GenerateConsoleCtrlEvent(1, [uint32]$process.Id)  # CTRL_BREAK_EVENT
+    if ($noConsole) {
+        # Join the service's hidden console just long enough to send Ctrl+Break, ignoring it ourselves.
+        if (-not [Panopticontrol.Console]::AttachConsole([uint32]$process.Id)) {
+            throw "Could not reach the service's console (Windows error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
+        }
+        [void][Panopticontrol.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+        [void][Panopticontrol.Console]::GenerateConsoleCtrlEvent(1, [uint32]$process.Id)  # CTRL_BREAK_EVENT
+        Start-Sleep -Milliseconds 200
+        [void][Panopticontrol.Console]::FreeConsole()
+        [void][Panopticontrol.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
+    } else {
+        [void][Panopticontrol.Console]::GenerateConsoleCtrlEvent(1, [uint32]$process.Id)  # CTRL_BREAK_EVENT
+    }
     if (-not $process.WaitForExit(30000)) { throw "Service PID $($process.Id) did not stop within 30 s" }
     return $process.ExitCode
 }
