@@ -463,7 +463,11 @@ void FileIndexApi::record_changes(const std::vector<FileChange>& changes, std::i
         const std::int64_t before = was ? static_cast<std::int64_t>(c.before->allocated) : 0;
         const std::int64_t after = is ? static_cast<std::int64_t>(c.after->allocated) : 0;
         const auto delta = after - before;
-        if (is && (c.created || !was) && after >= min) {
+        if (c.created && was) {
+            // The record slot was reused by a different file: the old one is gone, the new one is new.
+            if (before >= min) events.push_back({time, c.before->path, "deleted", 0, -before});
+            if (is && after >= min) events.push_back({time, c.after->path, "new", static_cast<std::uint64_t>(after), after});
+        } else if (is && (c.created || !was) && after >= min) {
             events.push_back({time, c.after->path, "new", static_cast<std::uint64_t>(after), after});
         } else if (was && !is && before >= min) {
             events.push_back({time, c.before->path, "deleted", 0, -before});

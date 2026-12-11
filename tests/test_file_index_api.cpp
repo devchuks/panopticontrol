@@ -326,3 +326,21 @@ TEST(FileIndexApiLive, NewGrownAndDeletedFilesAreRecordedInOrder) {
     EXPECT_EQ(files["items"].size(), 3u) << files.dump() << f.api->status().dump();
 }
 
+TEST(FileIndexApiLive, AReusedRecordSlotIsADeleteAndANewFileNotAShrink) {
+    LiveFixture f;
+    f.api->handle("index_start", nullptr);
+    ASSERT_EQ(f.wait_ready()["state"], "ready");
+    // Slot 10 held save.dat (10,000 B); make it big, then hand the slot to a different, tiny file.
+    f.journal->change(file_update(10, 8, 1, "save.dat", 50ull << 20));
+    ASSERT_TRUE(f.eventually([&] { return f.api->handle("space_new_files", json::object())["items"].size() == 1; }));
+    auto reused = file_update(10, 5, 5, "index.lock", 0);
+    reused.sequence = 2;  // NTFS bumps the sequence number when a slot gets a new file
+    f.journal->change(reused);
+    ASSERT_TRUE(f.eventually([&] { return f.api->handle("space_new_files", json::object())["items"].size() == 2; }));
+    const auto items = f.api->handle("space_new_files", json::object())["items"];
+    for (const auto& e : items) EXPECT_NE(e["kind"], "shrank") << items.dump();
+    EXPECT_TRUE(std::any_of(items.begin(), items.end(), [](const json& e) {
+        return e["kind"] == "deleted" && e["path"] == "C:\\Games\\save.dat";
+    })) << items.dump();
+}
+
