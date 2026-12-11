@@ -73,8 +73,11 @@ function Start-AppService {
         $pi = New-Object Panopticontrol.Console+PROCESS_INFORMATION
         $cmd = New-Object Text.StringBuilder "`"$exe`" --no-tray"
         $CREATE_NEW_PROCESS_GROUP = 0x200
-        if (-not [Panopticontrol.Console]::CreateProcess($null, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false,
-                $CREATE_NEW_PROCESS_GROUP, [IntPtr]::Zero, $root, [ref]$si, [ref]$pi)) { throw 'CreateProcess failed' }
+        if (-not [Panopticontrol.Console]::CreateProcess($exe, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false,
+                $CREATE_NEW_PROCESS_GROUP, [IntPtr]::Zero, $root, [ref]$si, [ref]$pi)) {
+            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "Could not start the Batch 8 service (Windows error $code)."
+        }
         [void][Panopticontrol.Console]::CloseHandle($pi.thread)
         [void][Panopticontrol.Console]::CloseHandle($pi.process)
     } finally { $env:LOCALAPPDATA = $saved }
@@ -95,8 +98,27 @@ function Stop-AppService($process) {
 # One request; returns the response data, or the error object for a refused request.
 function Ask([string]$method, [hashtable]$params = @{}) {
     $json = ($params | ConvertTo-Json -Compress -Depth 5)
-    $lines = & $client --request $method --params $json 2>$null
-    foreach ($line in $lines) {
+    # Pass JSON as one Windows argument without PowerShell 5.1 reinterpreting its quotes.
+    $quotedJson = $json -replace '(\\*)"', '$1$1\"'
+    $launch = [Diagnostics.ProcessStartInfo]::new()
+    $launch.FileName = $client
+    $launch.Arguments = "--request $method --params `"$quotedJson`""
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    $launch.RedirectStandardOutput = $true
+    $launch.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $launch.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($launch)
+    try {
+        # The client writes its server identification to stderr on success.
+        $process.BeginErrorReadLine()
+        $response = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+    } finally {
+        $process.Dispose()
+    }
+    foreach ($line in ($response -split '\r?\n')) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $message = $line | ConvertFrom-Json
         if ($message.type -eq 'response') { if ($message.ok) { return $message.data } else { return $message.error } }
     }
