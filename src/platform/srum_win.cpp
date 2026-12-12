@@ -1,5 +1,6 @@
 #include "platform/windows_network.h"
 
+#include "core/budget.h"
 #include "core/network.h"
 #include "core/srum_energy.h"
 #include "platform/pipe_security_win.h"
@@ -24,10 +25,15 @@ namespace {
 using nlohmann::json;
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
-constexpr std::uint64_t copy_limit = 48ull * 1024 * 1024;
-constexpr std::uint64_t folder_headroom = 280ull * 1024 * 1024;
+constexpr std::uint64_t mib = 1024 * 1024;
+constexpr auto copy_limit = 128 * mib;  // Database and all copied recovery logs combined.
+constexpr auto energy_export_limit = 64 * mib;
+constexpr auto scratch_margin = 16 * mib;  // ESE replay, temp files and concurrent small writes.
+constexpr auto scratch_reserve = (std::max)(copy_limit, energy_export_limit) + scratch_margin;
+static_assert(scratch_reserve < Limits{}.max_data_dir_bytes);
+constexpr auto folder_headroom = Limits{}.max_data_dir_bytes - scratch_reserve;
+constexpr JET_API_PTR cache_pages = 512;  // Process-wide ESE page cache ceiling, in database pages.
 constexpr auto network_table = L"{973F5D5C-1D90-4944-BE8E-24B94231A174}";
-constexpr std::uint64_t energy_export_limit = 64ull * 1024 * 1024;
 constexpr auto energy_export_timeout = 90s;
 
 struct Scratch {
@@ -139,7 +145,9 @@ DWORD copy_snapshot(const fs::path& source, const fs::path& scratch, bool& recov
 bool open_snapshot(Ese& ese, const fs::path& original, const fs::path& scratch, bool recover) {
     const auto copy = scratch / original.filename();
     const auto folder = scratch.wstring() + L"\\";
-    if (JetCreateInstanceW(&ese.instance, L"Panopticontrol SRUM") < JET_errSuccess) return false;
+    if (JetSetSystemParameterW(nullptr, JET_sesidNil, JET_paramCacheSizeMax, cache_pages, nullptr)
+            < JET_errSuccess ||
+        JetCreateInstanceW(&ese.instance, L"Panopticontrol SRUM") < JET_errSuccess) return false;
     auto parameter = [&](unsigned long key, JET_API_PTR value, const wchar_t* path) {
         return JetSetSystemParameterW(&ese.instance, JET_sesidNil, key, value, path) >= JET_errSuccess;
     };
@@ -306,8 +314,16 @@ json read_battery(const fs::path& scratch, const std::wstring& user_sid, std::st
     ResumeThread(thread.get());
     const auto deadline = std::chrono::steady_clock::now() + energy_export_timeout;
     DWORD waited = WAIT_TIMEOUT;
+    std::error_code ec;
     while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline &&
-           (waited = WaitForSingleObject(child.get(), 250)) == WAIT_TIMEOUT) {}
+           (waited = WaitForSingleObject(child.get(), 250)) == WAIT_TIMEOUT) {
+        const auto bytes = fs::file_size(output, ec);
+        if (!ec && bytes > energy_export_limit) {
+            TerminateJobObject(job.get(), 1);
+            WaitForSingleObject(child.get(), 1000);
+            return {{"state", "data_budget"}};
+        }
+    }
     if (waited != WAIT_OBJECT_0) {
         TerminateJobObject(job.get(), 1);
         return {{"state", stop.stop_requested() ? "cancelled" : "timed_out"}};
@@ -315,7 +331,6 @@ json read_battery(const fs::path& scratch, const std::wstring& user_sid, std::st
     DWORD exit_code = 1;
     GetExitCodeProcess(child.get(), &exit_code);
     if (exit_code == ERROR_ACCESS_DENIED) return {{"state", "needs_admin"}};
-    std::error_code ec;
     const auto size = fs::file_size(output, ec);
     if (exit_code != 0 || ec) return {{"state", "export_failed"}, {"exit_code", exit_code}};
     if (size > energy_export_limit) return {{"state", "data_budget"}};
@@ -328,14 +343,20 @@ json read_battery(const fs::path& scratch, const std::wstring& user_sid, std::st
     return summarize_srum_energy(csv, options);
 }
 
-json read_network_history(const fs::path& scratch, PSID user, std::stop_token stop) {
+fs::path system_srum_folder() {
     wchar_t path[MAX_PATH]{};
     const auto length = GetSystemDirectoryW(path, static_cast<UINT>(std::size(path)));
-    if (!length || length >= std::size(path)) return {{"state", "unavailable"}};
-    const auto system = fs::path(path) / L"sru";
+    return length && length < std::size(path) ? fs::path(path) / L"sru" : fs::path{};
+}
+
+json read_network_history(const fs::path& system, const fs::path& scratch, PSID user,
+                          std::stop_token stop) {
+    if (system.empty()) return {{"state", "unavailable"}};
     const auto folder = scratch / L"network";
     std::error_code ec;
-    if (!fs::create_directory(folder, ec)) return {{"state", "scratch_unavailable"}};
+    // The ESE instance below is destroyed before this guard removes the snapshot.
+    const Scratch snapshot{folder, fs::create_directory(folder, ec)};
+    if (!snapshot.created) return {{"state", "scratch_unavailable"}};
     bool recover = false;
     const auto copied = copy_snapshot(system, folder, recover, stop);
     if (copied != ERROR_SUCCESS)
@@ -352,9 +373,7 @@ json read_network_history(const fs::path& scratch, PSID user, std::stop_token st
     return read_network(ese, ids, stop);
 }
 
-}  // namespace
-
-json network_srum(const DataDir& data, std::stop_token stop) {
+json read_srum(const DataDir& data, const fs::path& source, bool include_battery, std::stop_token stop) {
     if (folder_size(data.root()) > folder_headroom) return {{"state", "data_budget"}};
     PSID raw_sid = nullptr;
     const auto sid = current_user_sid();
@@ -364,14 +383,34 @@ json network_srum(const DataDir& data, std::stop_token stop) {
     std::error_code ec;
     const Scratch scratch{folder, fs::create_directory(folder, ec)};
     if (!scratch.created) return {{"state", "scratch_unavailable"}};
-    // Two independent reads: one failing (for example "needs_admin") must not hide the other.
-    auto network = read_network_history(scratch.folder, owner.get(), stop);
-    auto battery = stop.stop_requested() ? json{{"state", "cancelled"}} : read_battery(scratch.folder, sid, stop);
+    auto network = read_network_history(source, scratch.folder, owner.get(), stop);
+    if (!include_battery) return network;
+    json battery;
+    if (stop.stop_requested()) {
+        battery = {{"state", "cancelled"}};
+    } else if (fs::exists(scratch.folder / L"network", ec) || ec) {
+        // If disposal failed, the outer guard retries it. Do not let exports overlap.
+        battery = {{"state", "scratch_unavailable"}};
+    } else if (folder_size(data.root()) > Limits{}.max_data_dir_bytes - energy_export_limit - scratch_margin) {
+        battery = {{"state", "data_budget"}};
+    } else {
+        battery = read_battery(scratch.folder, sid, stop);
+    }
     const auto ok = [](const json& part) { return part.value("state", std::string{}) == "ok"; };
     const auto state = stop.stop_requested() ? "cancelled"
                      : ok(network) || ok(battery) ? "ok"
                      : network.value("state", std::string{"unavailable"});
     return {{"state", state}, {"network", std::move(network)}, {"battery", std::move(battery)}};
+}
+
+}  // namespace
+
+json read_srum_network(const DataDir& data, const fs::path& source, std::stop_token stop) {
+    return read_srum(data, source, false, stop);
+}
+
+json network_srum(const DataDir& data, std::stop_token stop) {
+    return read_srum(data, system_srum_folder(), true, stop);
 }
 
 }  // namespace pc::platform

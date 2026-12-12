@@ -53,8 +53,8 @@ add_executable(panopticontrol_tests
   test_payloads.cpp
 )
 if(WIN32)
-  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp test_network_win.cpp)
-  target_link_libraries(panopticontrol_tests PRIVATE advapi32 ws2_32)
+  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp test_network_win.cpp test_srum_win.cpp)
+  target_link_libraries(panopticontrol_tests PRIVATE advapi32 esent psapi ws2_32)
 endif()
 target_link_libraries(panopticontrol_tests PRIVATE panopticore panopticontrol_warnings GTest::gtest_main)
 target_compile_definitions(panopticontrol_tests PRIVATE
