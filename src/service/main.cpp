@@ -38,6 +38,7 @@
 #include "platform/windows_change_journal.h"
 #include "platform/windows_hardware.h"
 #include "platform/windows_network.h"
+#include "platform/windows_live_trace.h"
 #include "platform/windows_health_probe.h"
 #include "platform/sensor_helper_win.h"
 #include "platform/windows_volume.h"
@@ -481,6 +482,8 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     std::atomic<bool> refresh_requested{false};
     WindowsProcessSource process_source;
     ProcessMonitor processes(process_source);
+    platform::WindowsLiveTrace live_trace;
+    const std::string live_topic = "live.activity";
     std::unique_ptr<HistoryStore> history;
     std::mutex history_mutex;  // the pipe thread reads history while the worker writes it
     const auto history_unavailable = [&](const std::runtime_error& error) {
@@ -606,14 +609,14 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         },
         [&log](const std::string& line) { log.warn(line); });
     std::vector<std::string> methods{"system_info", "process_history", "status", "refresh", "hardware",
-                                     "battery_history", "sensor_history"};
+                                     "battery_history", "sensor_history", "live.watch_file", "live.cancel_file_watch"};
     methods.insert(methods.end(), ipc::FileIndexApi::methods().begin(), ipc::FileIndexApi::methods().end());
     methods.insert(methods.end(), ipc::NetworkApi::methods().begin(), ipc::NetworkApi::methods().end());
     methods.insert(methods.end(), ipc::HealthApi::methods().begin(), ipc::HealthApi::methods().end());
 
     ipc::Hub hub(
         {"readings", "processes", "status", "hardware", ipc::FileIndexApi::topic, ipc::NetworkApi::topic,
-         ipc::NetworkApi::connections_topic, ipc::NetworkApi::diagnostic_topic}, methods,
+         ipc::NetworkApi::connections_topic, ipc::NetworkApi::diagnostic_topic, live_topic}, methods,
         [&](const std::string& method, const nlohmann::json& params) -> nlohmann::json {
             if (index_api.handles(method)) {
                 return index_api.handle(method, params);
@@ -622,6 +625,21 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                 auto result = network.handle(method, params);
                 stop.wake();
                 return result;
+            }
+            if (method == "live.watch_file") {
+                if (stop.requested() || !hub.has_subscribers(live_topic)) {
+                    return {{"state", "inactive"}};
+                }
+                if (!params.is_object() || params.size() != 1 || !params.contains("path") ||
+                    !params.at("path").is_string()) {
+                    throw ipc::RequestError{"invalid_argument", "Supply one local file path"};
+                }
+                const auto state = live_trace.watch(params.at("path").get_ref<const std::string&>());
+                return {{"state", state}};
+            }
+            if (method == "live.cancel_file_watch") {
+                live_trace.cancel_watch();
+                return {{"state", "cancelled"}};
             }
             if (health_api.handles(method)) {
                 return health_api.handle(method, params);
@@ -727,6 +745,14 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         return ipc::to_json(status);
     };
 
+    const auto publish_live = [&](std::span<const ProcessRow> rows, const ProcessGpuUse* gpu) {
+        const auto sample = live_trace.sample(rows, gpu);
+        const auto wall = std::chrono::floor<std::chrono::seconds>(
+            std::chrono::system_clock::now()).time_since_epoch().count();
+        hub.publish(live_topic, ipc::live_activity_to_json(sample.activity, sample.state, sample.watch,
+                                                         sample.seconds, wall));
+    };
+
     std::optional<std::future<void>> pending;
     auto next_hardware = std::chrono::steady_clock::time_point{};
     auto next_core_readings = std::chrono::steady_clock::time_point{};
@@ -737,6 +763,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         if (since < 1s && stop.wait_for(1s - since)) {
             break;
         }
+        live_trace.demand(hub.has_subscribers(live_topic));
         if (pending && pending->wait_for(0s) == std::future_status::ready) {
             pending->get();
             pending.reset();
@@ -802,7 +829,22 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                     if (auto diagnostic = network.updated_diagnostic())
                         hub.publish(ipc::NetworkApi::diagnostic_topic, *diagnostic);
                 }
+                const bool live_wanted = hub.has_subscribers(live_topic);
                 if (!core_due) {
+                    if (live_wanted) {
+                        const auto raw = source.sample(std::move(adapters));
+                        std::vector<ProcessRow> identities;
+                        if (auto list = process_source.snapshot()) {
+                            identities.reserve(list->items.size());
+                            for (auto& input : list->items) {
+                                ProcessRow row;
+                                row.id = {input.pid, input.started.value_or(0)};
+                                row.name = std::move(input.name);
+                                identities.push_back(std::move(row));
+                            }
+                        }
+                        publish_live(identities, raw.process_gpus ? &*raw.process_gpus : nullptr);
+                    }
                     save({}, {}, battery_minute, sensor_minute);
                     return;
                 }
@@ -813,6 +855,10 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                     checking.reset();
                 }
                 const auto process_result = processes.poll();
+                if (live_wanted) {
+                    const auto& gpu = result.current.process_gpus;
+                    publish_live(process_result.tree, gpu ? &*gpu : nullptr);
+                }
                 const bool health_security = health_api.security_active();
                 {
                     auto sample = health_live_reading(result.current, process_result, health_security,
@@ -858,7 +904,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         }
         health_api.tick();
         const bool fast_poll = hub.has_subscribers("hardware") || hub.has_subscribers(ipc::NetworkApi::topic) ||
-                               hub.has_subscribers(ipc::NetworkApi::diagnostic_topic);
+                               hub.has_subscribers(ipc::NetworkApi::diagnostic_topic) || hub.has_subscribers(live_topic);
         stop.wait_for(fast_poll ? 1s : 5s);
     }
     file_list_memory.set({});     // before index_api goes away
@@ -867,6 +913,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
         std::lock_guard lock(hub_for_index_mutex);
         hub_for_index = nullptr;
     }
+    live_trace.demand(false);
     network.stop();
     pool.close();
     if (pending) {

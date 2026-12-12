@@ -5,7 +5,7 @@
 .DESCRIPTION
   1. Stops any running Panopticontrol process.
   2. Stops and deletes the Panopticontrol Windows service, if one is installed (needs admin).
-  3. Stops any event-tracing (ETW) sessions whose name starts with "Panopticontrol".
+  3. Stops any event-tracing (ETW) sessions named "Panopticontrol-Live".
   4. Moves the data folder (%LOCALAPPDATA%\Panopticontrol) to the Recycle Bin.
   5. Checks the app is stopped and reports the result.
 
@@ -26,7 +26,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $processNames = @('panopticontrol_window', 'panopticontrol-service')
 $serviceName = 'Panopticontrol'
-$etwPrefix = 'Panopticontrol'
+$traceName = 'Panopticontrol-Live'
 $problems = @()
 
 # ---- 1. Processes
@@ -54,7 +54,7 @@ $etwLines = @()
 try { $etwLines = @(& logman.exe query -ets 2>$null) } catch { }
 foreach ($line in $etwLines) {
     $name = ($line.Trim() -split '\s+')[0]
-    if ($name -like "$etwPrefix*") {
+    if ($name -eq $traceName) {
         if ($PSCmdlet.ShouldProcess("tracing session '$name'", 'Stop')) {
             & logman.exe stop $name -ets | Out-Null
             if ($LASTEXITCODE -ne 0) { $problems += "could not stop tracing session '$name' (run as administrator)" }
@@ -117,6 +117,11 @@ if (-not $WhatIfPreference) {
 if ($WhatIfPreference) {
     Write-Host 'WhatIf: nothing was changed.'
     exit 0
+}
+$remainingTraces = @()
+try { $remainingTraces = @(& logman.exe query -ets 2>$null) } catch { }
+if ($remainingTraces -match ('^\s*' + [regex]::Escape($traceName) + '\s')) {
+    $problems += "tracing session '$traceName' still exists"
 }
 if ($problems.Count -gt 0) {
     $problems | ForEach-Object { Write-Warning $_ }

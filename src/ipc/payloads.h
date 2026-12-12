@@ -3,6 +3,7 @@
 // JSON shapes of the data the service publishes. Missing readings are JSON null, never 0,
 // so the window can show "unavailable" instead of a wrong number.
 
+#include "core/live_activity.h"
 #include "core/process_monitor.h"
 #include "core/reading_loop.h"
 #include "core/system_source.h"
@@ -29,6 +30,8 @@ nlohmann::json to_json(const SystemInfo& info);
 // `gpu` adds "gpus" (adapter names) and, per process, "gpu_percent" (one value per adapter);
 // without it they are null.
 nlohmann::json processes_to_json(const ProcessPoll& poll, const ProcessGpuUse* gpu = nullptr);
+nlohmann::json live_activity_to_json(const LiveSample& sample, std::string_view state,
+                                     std::string_view watch, double seconds, std::int64_t sampled_at);
 nlohmann::json process_history_to_json(const std::vector<ProcessMinute>& minutes);
 nlohmann::json to_json(const ServiceStatus& status);
 

@@ -92,6 +92,32 @@ json processes_to_json(const ProcessPoll& poll, const ProcessGpuUse* gpu) {
     return json{{"processes", rows}, {"gpus", gpu ? json(gpu->adapters) : json(nullptr)}};
 }
 
+json live_activity_to_json(const LiveSample& sample, std::string_view state, std::string_view watch,
+                           double seconds, std::int64_t sampled_at) {
+    const bool measured = state == "ok" && seconds > 0;
+    const auto rate = [measured, seconds](std::uint64_t bytes) -> json {
+        return measured ? json(static_cast<double>(bytes) / seconds) : json(nullptr);
+    };
+    json rows = json::array();
+    for (const auto& row : sample.rows) {
+        rows.push_back({{"pid", row.id.pid}, {"started", row.id.started}, {"name", row.name},
+                        {"sent_bytes_per_second", rate(row.counts.sent)},
+                        {"received_bytes_per_second", rate(row.counts.received)},
+                        {"disk_read_bytes_per_second", rate(row.counts.read)},
+                        {"disk_write_bytes_per_second", rate(row.counts.written)},
+                        {"gpu_percent", optional_value(row.gpu)}});
+    }
+    json writers = json::array();
+    for (const auto& writer : sample.writers) {
+        writers.push_back({{"pid", writer.id.pid}, {"started", writer.id.started},
+                           {"name", writer.name}, {"writes", writer.writes}});
+    }
+    return {{"state", state}, {"sampled_at", sampled_at},
+            {"seconds", measured ? json(seconds) : json(nullptr)}, {"partial", sample.partial},
+            {"gpus", sample.gpus}, {"rows", std::move(rows)},
+            {"file_watch", {{"state", watch}, {"partial", sample.watch_partial}, {"writers", std::move(writers)}}}};
+}
+
 json process_history_to_json(const std::vector<ProcessMinute>& minutes) {
     json out = json::array();
     for (const auto& m : minutes) {

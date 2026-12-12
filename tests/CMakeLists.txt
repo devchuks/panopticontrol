@@ -43,6 +43,7 @@ add_executable(panopticontrol_tests
   test_space_history.cpp
   test_file_index_api.cpp
   test_gpu_usage.cpp
+  test_live_activity.cpp
   test_hardware.cpp
   test_health.cpp
   test_health_api.cpp
@@ -53,7 +54,7 @@ add_executable(panopticontrol_tests
   test_payloads.cpp
 )
 if(WIN32)
-  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp test_network_win.cpp test_srum_win.cpp)
+  target_sources(panopticontrol_tests PRIVATE test_pipe_server.cpp test_network_win.cpp test_srum_win.cpp test_live_trace_win.cpp)
   target_link_libraries(panopticontrol_tests PRIVATE advapi32 esent psapi ws2_32)
 endif()
 target_link_libraries(panopticontrol_tests PRIVATE panopticore panopticontrol_warnings GTest::gtest_main)

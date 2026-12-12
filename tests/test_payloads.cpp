@@ -60,3 +60,22 @@ TEST(Payloads, NonAsciiNamesSurvive) {
 }
 
 }  // namespace
+
+TEST(Payloads, LiveActivityReportsMissingRatesAndKeepsConfirmedWriters) {
+    pc::LiveSample sample;
+    sample.rows.push_back({{50, 120}, "synthetic", {64, 16, 12, 4}, std::nullopt});
+    sample.writers.push_back({{50, 120}, "synthetic", 3});
+    sample.partial = true;
+    auto warming = pc::ipc::live_activity_to_json(sample, "warming_up", "watching", 0, 12);
+    ASSERT_EQ(warming["rows"].size(), 1u);
+    EXPECT_TRUE(warming["rows"][0]["sent_bytes_per_second"].is_null());
+    EXPECT_TRUE(warming["rows"][0]["gpu_percent"].is_null());
+    EXPECT_TRUE(warming["partial"].get<bool>());
+    EXPECT_EQ(warming["file_watch"]["writers"][0]["writes"], 3);
+
+    auto ready = pc::ipc::live_activity_to_json(sample, "ok", "expired", 2, 14);
+    EXPECT_EQ(ready["rows"][0]["sent_bytes_per_second"], 32);
+    EXPECT_EQ(ready["rows"][0]["disk_write_bytes_per_second"], 2);
+    EXPECT_EQ(ready["sampled_at"], 14);
+    EXPECT_EQ(ready["file_watch"]["state"], "expired");
+}
