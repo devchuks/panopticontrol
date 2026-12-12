@@ -4,7 +4,32 @@
 #include "core/history_store.h"
 #include "ipc/protocol.h"
 
+#include <array>
+
 namespace pc::ipc {
+
+// Filters the display copy of a sensor sample. History still consumes the original NVML flags.
+class NvidiaLimitDisplay {
+public:
+    void apply(nlohmann::json& sensors);
+    void reset();
+
+private:
+    struct Flag {
+        bool active = false;
+        bool pending = false;
+        void observe(bool raw);
+    };
+
+    struct Adapter {
+        std::string name;
+        Flag thermal;
+        Flag power;
+    };
+
+    std::optional<std::int64_t> last_sample_;
+    std::array<std::optional<Adapter>, 32> adapters_{};
+};
 
 nlohmann::json hardware_to_json(const HardwareSnapshot& snapshot,
                                const std::optional<nlohmann::json>& sensors = {});

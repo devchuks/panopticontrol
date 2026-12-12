@@ -278,3 +278,65 @@ TEST(SensorHelperPayload, LenovoFanRowsPassThroughWithZeroRpmAndTheReadingCap) {
 
 }  // namespace
 }  // namespace pc
+
+namespace {
+
+namespace ipc = pc::ipc;
+
+nlohmann::json nvidia_sample(std::int64_t at, bool thermal, bool power, int index = 0) {
+    return {{"sampled_at", at}, {"lenovo_power_mode", nullptr},
+            {"nvidia_clock_events", nlohmann::json::array({
+                {{"device_index", index}, {"device_name", "Fixture GPU"},
+                 {"thermal_throttling", thermal}, {"power_capped", power}}})}};
+}
+
+TEST(NvidiaLimitDisplay, AlternatingSamplesDoNotFlipTheHeadline) {
+    ipc::NvidiaLimitDisplay display;
+    for (int at = 10; at < 18; ++at) {
+        const bool limited = at % 2 != 0;
+        const auto raw = nvidia_sample(at, limited, limited);
+        auto card = raw;
+        display.apply(card);
+        const auto reply = ipc::hardware_to_json({}, card);
+        const auto& event = reply["sensors"]["nvidia_clock_events"][0];
+        EXPECT_FALSE(event["thermal_throttling"].get<bool>());
+        EXPECT_FALSE(event["power_capped"].get<bool>());
+        EXPECT_EQ(event["raw_thermal_throttling"], limited);
+        EXPECT_EQ(event["raw_power_capped"], limited);
+        const auto history = ipc::sensor_samples(raw);
+        ASSERT_EQ(history.size(), 2u);
+        EXPECT_DOUBLE_EQ(history[0].value, limited ? 1.0 : 0.0);
+        EXPECT_DOUBLE_EQ(history[1].value, limited ? 1.0 : 0.0);
+    }
+}
+
+TEST(NvidiaLimitDisplay, RequiresDistinctSamplesToEnterAndClearEachLimit) {
+    ipc::NvidiaLimitDisplay display;
+    auto power = [&](std::int64_t at, bool limited) {
+        auto card = nvidia_sample(at, false, limited);
+        display.apply(card);
+        return card["nvidia_clock_events"][0]["power_capped"].get<bool>();
+    };
+    EXPECT_FALSE(power(10, true));
+    EXPECT_FALSE(power(10, true));
+    EXPECT_TRUE(power(11, true));
+    EXPECT_TRUE(power(12, false));
+    EXPECT_TRUE(power(12, false));
+    EXPECT_FALSE(power(13, false));
+}
+
+TEST(NvidiaLimitDisplay, MissingSamplesDoNotConfirmAChange) {
+    ipc::NvidiaLimitDisplay display;
+    auto first = nvidia_sample(10, true, false);
+    display.apply(first);
+    auto missing = nvidia_sample(11, false, false);
+    missing["nvidia_clock_events"] = nullptr;
+    display.apply(missing);
+    EXPECT_TRUE(missing["nvidia_clock_events"].is_null());
+    auto next = nvidia_sample(12, true, false);
+    display.apply(next);
+    const auto& event = next["nvidia_clock_events"][0];
+    EXPECT_FALSE(event["thermal_throttling"].get<bool>());
+}
+
+}  // namespace

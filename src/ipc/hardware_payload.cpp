@@ -21,6 +21,74 @@ json counter(const std::optional<std::uint64_t>& value) {
 
 }  // namespace
 
+void NvidiaLimitDisplay::Flag::observe(bool raw) {
+    if (raw == active) {
+        pending = false;
+    } else if (pending) {
+        active = raw;
+        pending = false;
+    } else {
+        pending = true;
+    }
+}
+
+void NvidiaLimitDisplay::reset() {
+    last_sample_.reset();
+    adapters_ = {};
+}
+
+void NvidiaLimitDisplay::apply(nlohmann::json& sensors) {
+    const auto timestamp = sensors.find("sampled_at");
+    const auto events = sensors.find("nvidia_clock_events");
+    if (timestamp == sensors.end() || !timestamp->is_number_integer() ||
+        events == sensors.end() || !events->is_array()) {
+        reset();
+        return;
+    }
+    const auto at = timestamp->get<std::int64_t>();
+    if (at <= 0) {
+        reset();
+        return;
+    }
+    if (last_sample_ && (at < *last_sample_ || at - *last_sample_ > 15)) reset();
+    const bool fresh = !last_sample_ || at > *last_sample_;
+    last_sample_ = at;
+
+    std::array<bool, 32> seen{};
+    for (auto& event : *events) {
+        const auto device_index = event.find("device_index");
+        if (device_index == event.end() || !device_index->is_number_integer()) continue;
+        const auto number = device_index->get<std::int64_t>();
+        if (number < 0 || number >= static_cast<std::int64_t>(adapters_.size())) continue;
+        const auto index = static_cast<std::size_t>(number);
+        if (seen[index]) continue;
+        seen[index] = true;
+        const auto name = event.find("device_name");
+        const std::string id = name != event.end() && name->is_string() ? name->get<std::string>() : "";
+        auto& adapter = adapters_[index];
+        if (!adapter || adapter->name != id) adapter = Adapter{id, {}, {}};
+
+        const auto filter = [&](const char* field, const char* raw_field, Flag& flag) {
+            const auto value = event.find(field);
+            if (value == event.end() || !value->is_boolean()) {
+                if (fresh) flag = {};
+                return;
+            }
+            const bool raw = value->get<bool>();
+            if (fresh) flag.observe(raw);
+            *value = flag.active;
+            event[raw_field] = raw;
+        };
+        filter("thermal_throttling", "raw_thermal_throttling", adapter->thermal);
+        filter("power_capped", "raw_power_capped", adapter->power);
+    }
+    if (fresh) {
+        for (std::size_t i = 0; i < adapters_.size(); ++i) {
+            if (!seen[i]) adapters_[i].reset();
+        }
+    }
+}
+
 nlohmann::json hardware_to_json(const HardwareSnapshot& snapshot,
                                const std::optional<nlohmann::json>& sensors) {
     json drives = nullptr;

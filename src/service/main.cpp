@@ -477,6 +477,7 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
     std::mutex hardware_mutex;
     HardwareSnapshot latest_hardware;
     std::optional<nlohmann::json> latest_sensors;
+    ipc::NvidiaLimitDisplay throttle_display;
     platform::SensorHelper sensor_helper;
     std::atomic<bool> refresh_requested{false};
     WindowsProcessSource process_source;
@@ -779,6 +780,8 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                     std::lock_guard lock(hardware_mutex);
                     if (battery_sample) latest_hardware = std::move(*battery_sample);
                     latest_sensors = sensors;
+                    if (latest_sensors) throttle_display.apply(*latest_sensors);
+                    else throttle_display.reset();
                     if (hub.has_subscribers("hardware")) {
                         hub.publish("hardware", ipc::hardware_to_json(latest_hardware, latest_sensors));
                     }
