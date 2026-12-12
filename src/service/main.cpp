@@ -634,8 +634,10 @@ void collect_readings(const pc::DataDir& data, pc::StopSignal& stop, pc::Rotatin
                     !params.at("path").is_string()) {
                     throw ipc::RequestError{"invalid_argument", "Supply one local file path"};
                 }
-                const auto state = live_trace.watch(params.at("path").get_ref<const std::string&>());
-                return {{"state", state}};
+                const auto watch = live_trace.watch(params.at("path").get_ref<const std::string&>());
+                nlohmann::json result{{"state", watch.state}};
+                if (watch.win32_error) result["win32_error"] = *watch.win32_error;
+                return result;
             }
             if (method == "live.cancel_file_watch") {
                 live_trace.cancel_watch();

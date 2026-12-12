@@ -2,10 +2,12 @@
 
 #include "core/live_activity.h"
 
+#include <functional>
 #include <memory>
 #include <string_view>
 
 struct _EVENT_RECORD;
+struct _EVENT_TRACE_PROPERTIES;
 
 namespace pc::platform {
 
@@ -21,11 +23,19 @@ struct LiveTraceEvent {
 
 std::optional<LiveTraceEvent> decode_live_event(const _EVENT_RECORD&, std::uint64_t qpc_frequency);
 
+using LiveTraceControl = std::function<unsigned long(_EVENT_TRACE_PROPERTIES&, unsigned long)>;
+unsigned long update_live_file_events(bool enabled, const LiveTraceControl& control);
+
 struct LiveTraceSample {
     LiveSample activity;
     std::string_view state;
     std::string_view watch;
     double seconds = 0;
+};
+
+struct LiveFileWatch {
+    std::string_view state;
+    std::optional<unsigned long> win32_error{};
 };
 
 class WindowsLiveTrace {
@@ -37,7 +47,7 @@ public:
 
     void demand(bool wanted);
     LiveTraceSample sample(std::span<const ProcessRow> processes, const ProcessGpuUse* gpu);
-    std::string_view watch(std::string_view path);
+    LiveFileWatch watch(std::string_view path);
     void cancel_watch();
 
 private:

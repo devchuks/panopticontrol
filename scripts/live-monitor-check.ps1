@@ -64,9 +64,12 @@ function Assert-ServiceOwnership($owned, $started) {
 }
 
 function Trace-Exists {
-    $sessions = @(& logman.exe query -ets 2>$null)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the ETW session list.' }
-    return [bool]($sessions -match ('^\s*' + [regex]::Escape($traceName) + '\s'))
+    & logman.exe query $traceName -ets 2>$null | Out-Null
+    $status = $LASTEXITCODE
+    # logman returns this code when no session owns the exact name.
+    if ($status -eq -2144337918) { return $false }
+    if ($status -ne 0) { throw "ETW lookup failed during $phase (exit $status)." }
+    return $true
 }
 
 function Launch([string]$file, [string]$arguments, [bool]$capture) {
@@ -164,6 +167,7 @@ function Write-DummyFile([string]$target) {
     }
 }
 
+$phase = 'preflight'
 Assert-ServiceOwnership $null $null
 if (Trace-Exists) { throw 'An existing Batch 14 trace already owns the live target.' }
 Change-Slot '**Live-test slot: free**' $held
@@ -183,25 +187,35 @@ try {
     $service = Launch $exe '--no-tray' $false
     $serviceStarted = $service.StartTime
     Wait-For { $null -ne (Request 'status') } 'The isolated service did not answer.'
+    $phase = 'service idle before subscription'
     if (Trace-Exists) { throw 'A trace was running without subscribers.' }
 
+    $phase = 'first subscription'
     $subscriber = Launch $client '--subscribe live.activity --seconds 18' $true
     Wait-For { Trace-Exists } 'No trace started for the live subscriber.'
     $target = Join-Path $dataDir 'live-check-target.bin'
     $watch = Request 'live.watch_file' @{ path = $target }
-    if ($watch.state -ne 'watching') { throw "File watch failed with state $($watch.state)." }
+    # Give the service a complete publication interval after the trace becomes available.
+    Start-Sleep -Seconds 2
     Send-Loopback
     Write-DummyFile $target
     $frames = @(Finish-Client $subscriber 24000 | Where-Object { $_.type -eq 'event' -and $_.topic -eq 'live.activity' })
     $subscriber = $null
+    $phase = 'last unsubscribe'
     Wait-For { -not (Trace-Exists) } 'Trace survived the last unsubscribe.'
 
     $rows = @($frames | ForEach-Object { $_.data.rows } | Where-Object pid -eq $PID)
     $writers = @($frames | ForEach-Object { $_.data.file_watch.writers } | Where-Object pid -eq $PID)
-    $network = [bool]($rows | Where-Object { $_.sent_bytes_per_second -gt 0 -and $_.received_bytes_per_second -gt 0 })
+    $sent = [bool]($rows | Where-Object { $_.sent_bytes_per_second -gt 0 })
+    $received = [bool]($rows | Where-Object { $_.received_bytes_per_second -gt 0 })
+    $network = $sent -and $received
     $disk = [bool]($rows | Where-Object { $_.disk_write_bytes_per_second -gt 0 })
     $gpuSamples = @($frames | Where-Object { $_.data.gpus.Count -gt 0 }).Count
+    $gpuReadingFrames = @($frames | Where-Object {
+        @($_.data.rows | Where-Object { $null -ne $_.gpu_percent -and @($_.gpu_percent).Count -gt 0 }).Count -gt 0
+    }).Count
 
+    $phase = 'crash and restart'
     $subscriber = Launch $client '--subscribe live.activity --seconds 7' $true
     Wait-For { Trace-Exists } 'The second subscriber did not start a trace.'
     Assert-Slot
@@ -231,8 +245,11 @@ try {
     $report = [ordered]@{
         network = $network
         disk_write = $disk
-        confirmed_writer = $writers.Count -gt 0
+        file_watch_state = $watch.state
+        file_watch_win32_error = $watch.win32_error
+        confirmed_writer = $watch.state -eq 'watching' -and $writers.Count -gt 0
         gpu_samples = $gpuSamples
+        gpu_reading_frames = $gpuReadingFrames
         recovered_after_crash = -not (Trace-Exists)
         orphan_observed = $orphanObserved
         idle_cpu_percent = [Math]::Round(100 * ($service.TotalProcessorTime.TotalSeconds - $cpuStart) /
@@ -242,7 +259,7 @@ try {
     $json = $report | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $fixture 'summary.json'), $json)
     Write-Output $json
-    if (-not $network -or -not $disk -or $writers.Count -eq 0 -or -not $report.recovered_after_crash) {
+    if (-not $network -or -not $disk -or -not $report.confirmed_writer -or -not $report.recovered_after_crash) {
         throw 'One or more required live readings did not verify.'
     }
 } finally {
@@ -255,6 +272,7 @@ try {
     }
     try {
         if ($prepared) {
+            $phase = 'fixture cleanup'
             Assert-Slot
             Assert-ServiceOwnership $service $serviceStarted
             & (Join-Path $PSScriptRoot 'stop-everything.ps1') -WhatIf

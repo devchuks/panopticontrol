@@ -187,6 +187,20 @@ std::optional<LiveTraceEvent> decode_live_event(const EVENT_RECORD& record, std:
     return LiveTraceEvent{opcode == 10 ? TraceEventKind::disk_read : TraceEventKind::disk_written, at, *tid, 0, *bytes};
 }
 
+unsigned long update_live_file_events(bool enabled, const LiveTraceControl& control) {
+    TraceProperties trace(true);
+    auto& properties = trace.properties;
+    const auto queried = control(properties, EVENT_TRACE_CONTROL_QUERY);
+    if (queried != ERROR_SUCCESS) return queried;
+    if ((properties.LogFileMode & EVENT_TRACE_REAL_TIME_MODE) == 0) return ERROR_INVALID_DATA;
+    // Keep the running session's real-time mode. A zero mode would request turning delivery off.
+    properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    properties.LogFileNameOffset = 0;
+    if (enabled) properties.EnableFlags |= watch_flags;
+    else properties.EnableFlags &= ~watch_flags;
+    return control(properties, EVENT_TRACE_CONTROL_UPDATE);
+}
+
 struct WindowsLiveTrace::Impl {
     struct ThreadOwner { std::uint32_t pid; std::uint64_t since; };
 
@@ -323,10 +337,10 @@ struct WindowsLiveTrace::Impl {
         state = "inactive";
     }
 
-    bool set_watch_flags(bool enable) {
-        TraceProperties p;
-        p.properties.EnableFlags = base_flags | (enable ? watch_flags : 0);
-        return ControlTraceW(session, nullptr, &p.properties, EVENT_TRACE_CONTROL_UPDATE) == ERROR_SUCCESS;
+    ULONG set_watch_flags(bool enable) {
+        return update_live_file_events(enable, [this](auto& props, auto command) {
+            return ControlTraceW(session, nullptr, &props, command);
+        });
     }
 
     void end_watch(std::string_view result) {
@@ -336,7 +350,7 @@ struct WindowsLiveTrace::Impl {
             target = {};
             activity.end_watch();
         }
-        if (!set_watch_flags(false)) {
+        if (set_watch_flags(false) != ERROR_SUCCESS) {
             stop();  // Stop delivery if we cannot remove the file provider flags.
             if (wanted) start();
         }
@@ -466,12 +480,12 @@ LiveTraceSample WindowsLiveTrace::sample(std::span<const ProcessRow> processes, 
     return impl_->sample(processes, gpu);
 }
 
-std::string_view WindowsLiveTrace::watch(std::string_view path) {
+LiveFileWatch WindowsLiveTrace::watch(std::string_view path) {
     auto target = watch_path(path);
-    if (target.device.empty()) return "invalid_path";
+    if (target.device.empty()) return {"invalid_path"};
     std::lock_guard lock(impl_->control_mutex);
-    if (!impl_->session) return impl_->state;
-    if (impl_->watch_state == "watching") return "busy";
+    if (!impl_->session) return {impl_->state};
+    if (impl_->watch_state == "watching") return {"busy"};
     {
         std::lock_guard events(impl_->event_mutex);
         impl_->activity.begin_watch();
@@ -479,14 +493,22 @@ std::string_view WindowsLiveTrace::watch(std::string_view path) {
         impl_->watch_since = filetime_now();
         impl_->watch_until = Clock::now() + watch_duration;
     }
-    if (!impl_->set_watch_flags(true)) {
-        std::lock_guard events(impl_->event_mutex);
-        impl_->target = {};
-        impl_->activity.end_watch();
-        return "unavailable";
+    const auto status = impl_->set_watch_flags(true);
+    if (status != ERROR_SUCCESS) {
+        {
+            std::lock_guard events(impl_->event_mutex);
+            impl_->target = {};
+            impl_->activity.end_watch();
+        }
+        // An update may have partly succeeded. Stop file delivery before returning an error.
+        if (impl_->set_watch_flags(false) != ERROR_SUCCESS) {
+            impl_->stop();
+            if (impl_->wanted) impl_->start();
+        }
+        return {"unavailable", status};
     }
     impl_->watch_state = "watching";
-    return impl_->watch_state;
+    return {impl_->watch_state};
 }
 
 void WindowsLiveTrace::cancel_watch() {

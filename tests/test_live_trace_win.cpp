@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <windows.h>
+#include <evntrace.h>
 #include <evntcons.h>
 
 #include <array>
@@ -87,6 +88,41 @@ TEST(WindowsLiveTrace, ThreadRundownUsesPayloadIds) {
     EXPECT_EQ(decoded->kind, TraceEventKind::thread_start);
     EXPECT_EQ(decoded->subject, 91u);
     EXPECT_EQ(decoded->pid, 45u);
+}
+
+TEST(WindowsLiveTrace, KeepsRealTimeDeliveryWhenChangingFileEvents) {
+    constexpr ULONG original_mode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE;
+    constexpr ULONG original_flags = EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP;
+    constexpr ULONG file_flags = EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_FILE_IO |
+                                 EVENT_TRACE_FLAG_FILE_IO_INIT;
+    for (const bool enabled : {true, false}) {
+        std::vector<ULONG> calls;
+        const auto control = [&](EVENT_TRACE_PROPERTIES& properties, ULONG command) -> ULONG {
+            calls.push_back(command);
+            if (command == EVENT_TRACE_CONTROL_QUERY) {
+                properties.LogFileMode = original_mode;
+                properties.EnableFlags = enabled ? original_flags : original_flags | file_flags;
+                properties.LogFileNameOffset = 456;
+                properties.Wnode.Flags = 0;
+                return ERROR_SUCCESS;
+            }
+            EXPECT_EQ(command, static_cast<ULONG>(EVENT_TRACE_CONTROL_UPDATE));
+            EXPECT_EQ(properties.EnableFlags, enabled ? original_flags | file_flags : original_flags);
+            EXPECT_EQ(properties.LogFileNameOffset, 0u);
+            EXPECT_EQ(properties.Wnode.Flags, static_cast<ULONG>(WNODE_FLAG_TRACED_GUID));
+            return properties.LogFileMode == original_mode ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+        };
+        EXPECT_EQ(pc::platform::update_live_file_events(enabled, control), static_cast<ULONG>(ERROR_SUCCESS));
+        EXPECT_EQ(calls, (std::vector<ULONG>{EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_UPDATE}));
+    }
+}
+
+TEST(WindowsLiveTrace, AFailedSessionQueryDoesNotAttemptAnUpdate) {
+    const auto control = [](EVENT_TRACE_PROPERTIES&, ULONG command) -> ULONG {
+        EXPECT_EQ(command, static_cast<ULONG>(EVENT_TRACE_CONTROL_QUERY));
+        return ERROR_WMI_INSTANCE_NOT_FOUND;
+    };
+    EXPECT_EQ(pc::platform::update_live_file_events(true, control), static_cast<ULONG>(ERROR_WMI_INSTANCE_NOT_FOUND));
 }
 
 }  // namespace
