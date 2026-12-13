@@ -109,6 +109,31 @@ TEST(LiveActivity, CappedSampleKeepsEachAdaptersBusiestProcessAndTopIo) {
     EXPECT_FALSE(contains(503));
 }
 
+TEST(LiveActivity, DiskTrafficCannotHideTheBusiestUploadDownloadOrCombinedNetworkUser) {
+    pc::LiveActivity activity;
+    std::vector<pc::ProcessRow> processes;
+    for (std::uint32_t pid = 1; pid <= pc::live_row_limit; ++pid) {
+        processes.push_back(process(pid, 100, "disk"));
+        activity.add(pid, 120, ActivityKind::written, 10000 + pid);
+    }
+    processes.push_back(process(501, 100, "uploader"));
+    processes.push_back(process(502, 100, "downloader"));
+    processes.push_back(process(503, 100, "both"));
+    activity.add(501, 120, ActivityKind::sent, 800);
+    activity.add(502, 120, ActivityKind::received, 900);
+    activity.add(503, 120, ActivityKind::sent, 600);
+    activity.add(503, 120, ActivityKind::received, 600);
+
+    const auto sample = activity.take(processes);
+    ASSERT_EQ(sample.rows.size(), pc::live_row_limit);
+    EXPECT_TRUE(sample.partial);
+    for (const auto pid : {501u, 502u, 503u, static_cast<std::uint32_t>(pc::live_row_limit)}) {
+        EXPECT_TRUE(std::any_of(sample.rows.begin(), sample.rows.end(),
+                                [pid](const auto& row) { return row.id.pid == pid; })) << pid;
+    }
+    EXPECT_TRUE(activity.take(processes).rows.empty());
+}
+
 TEST(LiveActivity, FileWatchReportsOnlyMatchedSuccessfulWrites) {
     pc::LiveActivity activity;
     const std::array processes{process(42, 100, "writer")};

@@ -94,24 +94,29 @@ LiveSample LiveActivity::take(std::span<const ProcessRow> processes, const Proce
     buckets_.clear();
     gpu_baseline_ = std::move(next_baseline);
     if (result.rows.size() > live_row_limit) {
-        // A renderer can be busy with no I/O. Reserve a place for each active GPU's leader.
-        std::set<std::uint32_t> gpu_leaders;
+        // A busy disk can crowd out every network user, and a renderer may have no I/O.
+        // Keep each active column's leader before filling the remaining slots by total I/O.
+        std::set<std::uint32_t> leaders;
+        const auto keep_leader = [&](auto metric) {
+            const auto leader = std::max_element(result.rows.begin(), result.rows.end(),
+                [&](const LiveRow& a, const LiveRow& b) { return metric(a) < metric(b); });
+            if (metric(*leader) > 0) leaders.insert(leader->id.pid);
+        };
+        keep_leader([](const LiveRow& row) { return row.counts.sent; });
+        keep_leader([](const LiveRow& row) { return row.counts.received; });
+        keep_leader([](const LiveRow& row) {
+            return static_cast<double>(row.counts.sent) + static_cast<double>(row.counts.received);
+        });
+        keep_leader([](const LiveRow& row) { return row.counts.read; });
+        keep_leader([](const LiveRow& row) { return row.counts.written; });
         for (std::size_t adapter = 0; adapter < result.gpus.size(); ++adapter) {
-            const LiveRow* leader = nullptr;
-            double highest = 0;
-            for (const auto& row : result.rows) {
-                if (!row.gpu || adapter >= row.gpu->size()) continue;
-                const double percent = (*row.gpu)[adapter];
-                if (percent > highest) {
-                    highest = percent;
-                    leader = &row;
-                }
-            }
-            if (leader) gpu_leaders.insert(leader->id.pid);
+            keep_leader([adapter](const LiveRow& row) {
+                return row.gpu && adapter < row.gpu->size() ? (*row.gpu)[adapter] : 0.0;
+            });
         }
         const auto preferred = [&](const LiveRow& a, const LiveRow& b) {
-            const bool a_leads = gpu_leaders.contains(a.id.pid);
-            const bool b_leads = gpu_leaders.contains(b.id.pid);
+            const bool a_leads = leaders.contains(a.id.pid);
+            const bool b_leads = leaders.contains(b.id.pid);
             if (a_leads != b_leads) return a_leads;
             if (activity_size(a) != activity_size(b)) return activity_size(a) > activity_size(b);
             return a.id.pid < b.id.pid;
