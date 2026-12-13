@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -74,6 +75,38 @@ TEST(LiveActivity, OverflowDoesNotGrowTheProcessMap) {
     ASSERT_EQ(report.rows.size(), 1u);
     EXPECT_EQ(report.rows[0].id.pid, 1u);
     EXPECT_TRUE(report.partial);
+}
+
+TEST(LiveActivity, CappedSampleKeepsEachAdaptersBusiestProcessAndTopIo) {
+    pc::LiveActivity activity;
+    pc::ProcessGpuUse gpu;
+    gpu.adapters = {"first", "second"};
+    std::vector<pc::ProcessRow> processes;
+    for (std::uint32_t pid = 1; pid <= pc::live_row_limit; ++pid) {
+        processes.push_back(process(pid, 100, "io"));
+    }
+    processes.push_back(process(501, 100, "renderer"));
+    processes.push_back(process(502, 100, "encoder"));
+    processes.push_back(process(503, 100, "idle"));
+    gpu.by_pid[501] = {85.0, 2.0};
+    gpu.by_pid[502] = {0.0, 62.0};
+    gpu.by_pid[503] = {0.0, 0.0};
+
+    (void)activity.take(processes, &gpu);
+    for (std::uint32_t pid = 1; pid <= pc::live_row_limit; ++pid) {
+        activity.add(pid, 120, ActivityKind::sent, pid);
+    }
+    const auto sample = activity.take(processes, &gpu);
+    ASSERT_EQ(sample.rows.size(), pc::live_row_limit);
+    EXPECT_TRUE(sample.partial);
+    const auto contains = [&](std::uint32_t pid) {
+        return std::any_of(sample.rows.begin(), sample.rows.end(),
+                           [pid](const auto& row) { return row.id.pid == pid; });
+    };
+    EXPECT_TRUE(contains(501));
+    EXPECT_TRUE(contains(502));
+    EXPECT_TRUE(contains(pc::live_row_limit));
+    EXPECT_FALSE(contains(503));
 }
 
 TEST(LiveActivity, FileWatchReportsOnlyMatchedSuccessfulWrites) {

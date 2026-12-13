@@ -94,8 +94,29 @@ LiveSample LiveActivity::take(std::span<const ProcessRow> processes, const Proce
     buckets_.clear();
     gpu_baseline_ = std::move(next_baseline);
     if (result.rows.size() > live_row_limit) {
-        std::partial_sort(result.rows.begin(), result.rows.begin() + live_row_limit, result.rows.end(),
-                          [](const LiveRow& a, const LiveRow& b) { return activity_size(a) > activity_size(b); });
+        // A renderer can be busy with no I/O. Reserve a place for each active GPU's leader.
+        std::set<std::uint32_t> gpu_leaders;
+        for (std::size_t adapter = 0; adapter < result.gpus.size(); ++adapter) {
+            const LiveRow* leader = nullptr;
+            double highest = 0;
+            for (const auto& row : result.rows) {
+                if (!row.gpu || adapter >= row.gpu->size()) continue;
+                const double percent = (*row.gpu)[adapter];
+                if (percent > highest) {
+                    highest = percent;
+                    leader = &row;
+                }
+            }
+            if (leader) gpu_leaders.insert(leader->id.pid);
+        }
+        const auto preferred = [&](const LiveRow& a, const LiveRow& b) {
+            const bool a_leads = gpu_leaders.contains(a.id.pid);
+            const bool b_leads = gpu_leaders.contains(b.id.pid);
+            if (a_leads != b_leads) return a_leads;
+            if (activity_size(a) != activity_size(b)) return activity_size(a) > activity_size(b);
+            return a.id.pid < b.id.pid;
+        };
+        std::partial_sort(result.rows.begin(), result.rows.begin() + live_row_limit, result.rows.end(), preferred);
         result.rows.resize(live_row_limit);
         result.partial = true;
     }
